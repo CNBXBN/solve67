@@ -52,6 +52,7 @@
 /* Inputs up to this length stay on the CPU fast path; 9-10 digit optimize
    mode fuses the CPU cost DP with the GPU flat scan. */
 #define CPU_OPT_DP_FIRST_MAXN 8
+#define MAX_CPU_THREADS 64
 
 /* Cooperative cancellation flags for fused CPU+GPU searches. */
 static volatile int g_cpu_abort = 0;
@@ -63,6 +64,20 @@ static void set_abort_flag(volatile int *f, int v)
     InterlockedExchange((volatile LONG *)f, v);
 #else
     *f = v;
+#endif
+}
+
+static int cpu_worker_count(void)
+{
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int nt = (int)si.dwNumberOfProcessors;
+    if (nt < 1) nt = 1;
+    if (nt > MAX_CPU_THREADS) nt = MAX_CPU_THREADS;
+    return nt;
+#else
+    return 1;
 #endif
 }
 
@@ -808,87 +823,198 @@ static void cmap_add(CMap *m, const Frac *v, uint8_t mask, uint8_t prec, uint16_
     s->count++;
 }
 
-static int dp_build_cost(const int *dig, int n, int track, int concat, uint64_t *combos_out)
+static int dp_build_cost_interval(const int *dig, int track, int concat,
+                                  int i, int j, uint64_t *combos_out)
+{
+    int len = j - i + 1;
+    CMap *M = &CDP[i][j];
+    uint64_t combos = 0;
+    cmap_init(M, len == 1 ? 8 : 16);
+    if (concat || len == 1) {
+        Frac v = frac_from_int(chunk_value_int(dig, i, j));
+        cmap_add(M, &v, 0, 3, 0);
+    }
+    if (len == 1) {
+        if (combos_out) *combos_out = 0;
+        return 1;
+    }
+    for (int k = i; k < j; k++) {
+        CMap *A = &CDP[i][k], *B = &CDP[k + 1][j];
+        for (size_t ia = 0; ia < A->cap; ia++) {
+            CSlot *sa = &A->slots[ia];
+            if (sa->den == 0) continue;
+            Frac fa = { sa->num, sa->den };
+            for (size_t ib = 0; ib < B->cap; ib++) {
+                CSlot *sb = &B->slots[ib];
+                if (sb->den == 0) continue;
+                Frac fb = { sb->num, sb->den };
+                combos++;
+                if ((combos & 1023u) == 0u && g_cpu_abort) {
+                    if (combos_out) *combos_out = combos;
+                    return 0;
+                }
+                for (int op = 0; op < 4; op++) {
+                    Frac r; int ok = 0;
+                    switch (op) {
+                        case 0: ok = frac_add(fa, fb, &r); break;
+                        case 1: ok = frac_sub(fa, fb, &r); break;
+                        case 2: ok = frac_mul(fa, fb, &r); break;
+                        case 3: ok = frac_div(fa, fb, &r); break;
+                    }
+                    if (!ok) continue;
+                    uint8_t pp = (op < 2) ? 1u : 2u;
+                    uint8_t am[16], bm[16];
+                    uint16_t av[16], bv[16];
+                    int na = 0, nb = 0;
+                    const CEnt *ea = &A->ents[sa->off];
+                    for (int q = 0; q < sa->count; q++) {
+                        int prec = ea[q].key & 3;
+                        uint8_t mask = (uint8_t)(ea[q].key >> 2);
+                        uint16_t c = (uint16_t)(ea[q].cost +
+                                      ((prec < (int)pp) ? (1u << 5) : 0u));
+                        int f = -1;
+                        for (int z = 0; z < na; z++) if (am[z] == mask) { f = z; break; }
+                        if (f < 0) { am[na] = mask; av[na] = c; na++; }
+                        else if (c < av[f]) av[f] = c;
+                    }
+                    const CEnt *eb = &B->ents[sb->off];
+                    for (int q = 0; q < sb->count; q++) {
+                        int prec = eb[q].key & 3;
+                        uint8_t mask = (uint8_t)(eb[q].key >> 2);
+                        int extra = (prec < (int)pp) ||
+                                    (prec == (int)pp && (op == 1 || op == 3));
+                        uint16_t c = (uint16_t)(eb[q].cost + (extra ? (1u << 5) : 0u));
+                        int f = -1;
+                        for (int z = 0; z < nb; z++) if (bm[z] == mask) { f = z; break; }
+                        if (f < 0) { bm[nb] = mask; bv[nb] = c; nb++; }
+                        else if (c < bv[f]) bv[f] = c;
+                    }
+                    for (int x = 0; x < na; x++) {
+                        for (int y = 0; y < nb; y++) {
+                            uint8_t rm = (uint8_t)(am[x] | bm[y] |
+                                         (track ? (1u << op) : 0u));
+                            uint16_t total = (uint16_t)(av[x] + bv[y] + 1u);
+                            cmap_add(M, &r, rm, pp, total);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (combos_out) *combos_out = combos;
+    return 1;
+}
+
+#ifdef _WIN32
+typedef struct {
+    const int *dig;
+    int track, concat, len, nint;
+    volatile LONG next;
+} DpLenCtx;
+
+typedef struct {
+    DpLenCtx *ctx;
+    uint64_t combos;
+    int ok;
+} DpLenArg;
+
+static DWORD WINAPI dp_len_thread_proc(LPVOID param)
+{
+    DpLenArg *a = (DpLenArg *)param;
+    DpLenCtx *c = a->ctx;
+    uint64_t total = 0;
+    int ok = 1;
+    for (;;) {
+        if (g_cpu_abort) { ok = 0; break; }
+        LONG idx = InterlockedIncrement(&c->next) - 1;
+        if (idx >= c->nint) break;
+        uint64_t combos = 0;
+        if (!dp_build_cost_interval(c->dig, c->track, c->concat,
+                                    (int)idx, (int)idx + c->len - 1, &combos)) {
+            ok = 0;
+            total += combos;
+            break;
+        }
+        total += combos;
+    }
+    a->combos = total;
+    a->ok = ok;
+    return 0;
+}
+#endif
+
+static int dp_build_cost(const int *dig, int n, int track, int concat, int max_len,
+                         uint64_t *combos_out)
 {
     uint64_t combos = 0;
+    if (max_len > n) max_len = n;
     g_track = track;
     g_concat = concat;
     g_n = n;
     for (int i = 0; i < n; i++) g_dig[i] = dig[i];
 
-    for (int len = 1; len <= n; len++) {
-        for (int i = 0; i + len <= n; i++) {
-            int j = i + len - 1;
-            CMap *M = &CDP[i][j];
-            cmap_init(M, len == 1 ? 8 : 16);
-            if (concat || len == 1) {
-                Frac v = frac_from_int(chunk_value_int(dig, i, j));
-                cmap_add(M, &v, 0, 3, 0);
+    for (int len = 1; len <= max_len; len++) {
+        int nint = n - len + 1;
+#ifdef _WIN32
+        int want = cpu_worker_count();
+        if (want > nint) want = nint;
+        if (n >= 9 && len >= n - 3 && nint > 1 && want > 1) {
+            DpLenCtx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.dig = dig;
+            ctx.track = track;
+            ctx.concat = concat;
+            ctx.len = len;
+            ctx.nint = nint;
+            ctx.next = 0;
+            DpLenArg args[MAX_CPU_THREADS];
+            HANDLE handles[MAX_CPU_THREADS];
+            int made = 0;
+            for (int t = 0; t < want - 1; t++) {
+                args[made].ctx = &ctx;
+                args[made].combos = 0;
+                args[made].ok = 1;
+                HANDLE h = CreateThread(NULL, 0, dp_len_thread_proc, &args[made], 0, NULL);
+                if (h) handles[made++] = h;
             }
-            if (len == 1) continue;
-            for (int k = i; k < j; k++) {
-                CMap *A = &CDP[i][k], *B = &CDP[k + 1][j];
-                for (size_t ia = 0; ia < A->cap; ia++) {
-                    CSlot *sa = &A->slots[ia];
-                    if (sa->den == 0) continue;
-                    Frac fa = { sa->num, sa->den };
-                    for (size_t ib = 0; ib < B->cap; ib++) {
-                        CSlot *sb = &B->slots[ib];
-                        if (sb->den == 0) continue;
-                        Frac fb = { sb->num, sb->den };
-                        combos++;
-                        if ((combos & 1023u) == 0u && g_cpu_abort) {
-                            if (combos_out) *combos_out = combos;
-                            return 0;
-                        }
-                        for (int op = 0; op < 4; op++) {
-                            Frac r; int ok = 0;
-                            switch (op) {
-                                case 0: ok = frac_add(fa, fb, &r); break;
-                                case 1: ok = frac_sub(fa, fb, &r); break;
-                                case 2: ok = frac_mul(fa, fb, &r); break;
-                                case 3: ok = frac_div(fa, fb, &r); break;
-                            }
-                            if (!ok) continue;
-                            uint8_t pp = (op < 2) ? 1u : 2u;
-                            uint8_t am[16], bm[16];
-                            uint16_t av[16], bv[16];
-                            int na = 0, nb = 0;
-                            const CEnt *ea = &A->ents[sa->off];
-                            for (int q = 0; q < sa->count; q++) {
-                                int prec = ea[q].key & 3;
-                                uint8_t mask = (uint8_t)(ea[q].key >> 2);
-                                uint16_t c = (uint16_t)(ea[q].cost +
-                                              ((prec < (int)pp) ? (1u << 5) : 0u));
-                                int f = -1;
-                                for (int z = 0; z < na; z++) if (am[z] == mask) { f = z; break; }
-                                if (f < 0) { am[na] = mask; av[na] = c; na++; }
-                                else if (c < av[f]) av[f] = c;
-                            }
-                            const CEnt *eb = &B->ents[sb->off];
-                            for (int q = 0; q < sb->count; q++) {
-                                int prec = eb[q].key & 3;
-                                uint8_t mask = (uint8_t)(eb[q].key >> 2);
-                                int extra = (prec < (int)pp) ||
-                                            (prec == (int)pp && (op == 1 || op == 3));
-                                uint16_t c = (uint16_t)(eb[q].cost + (extra ? (1u << 5) : 0u));
-                                int f = -1;
-                                for (int z = 0; z < nb; z++) if (bm[z] == mask) { f = z; break; }
-                                if (f < 0) { bm[nb] = mask; bv[nb] = c; nb++; }
-                                else if (c < bv[f]) bv[f] = c;
-                            }
-                            for (int x = 0; x < na; x++) {
-                                for (int y = 0; y < nb; y++) {
-                                    uint8_t rm = (uint8_t)(am[x] | bm[y] |
-                                                 (track ? (1u << op) : 0u));
-                                    uint16_t total = (uint16_t)(av[x] + bv[y] + 1u);
-                                    cmap_add(M, &r, rm, pp, total);
-                                }
-                            }
-                        }
-                    }
+            int mainok = 1;
+            uint64_t maincombos = 0;
+            for (;;) {
+                if (g_cpu_abort) { mainok = 0; break; }
+                LONG idx = InterlockedIncrement(&ctx.next) - 1;
+                if (idx >= nint) break;
+                uint64_t c = 0;
+                if (!dp_build_cost_interval(dig, track, concat,
+                                            (int)idx, (int)idx + len - 1, &c)) {
+                    mainok = 0;
+                    maincombos += c;
+                    break;
                 }
+                maincombos += c;
             }
+            if (made > 0)
+                WaitForMultipleObjects((DWORD)made, handles, TRUE, INFINITE);
+            for (int t = 0; t < made; t++) CloseHandle(handles[t]);
+            combos += maincombos;
+            int okall = mainok;
+            for (int t = 0; t < made; t++) {
+                combos += args[t].combos;
+                if (!args[t].ok) okall = 0;
+            }
+            if (!okall || g_cpu_abort) {
+                if (combos_out) *combos_out = combos;
+                return 0;
+            }
+            continue;
+        }
+#endif
+        for (int i = 0; i < nint; i++) {
+            uint64_t c = 0;
+            if (!dp_build_cost_interval(dig, track, concat, i, i + len - 1, &c)) {
+                if (combos_out) *combos_out = combos + c;
+                return 0;
+            }
+            combos += c;
         }
     }
     if (combos_out) *combos_out = combos;
@@ -1014,6 +1140,270 @@ static int reconstruct_cost(int i, int j, Frac val, uint8_t mask, uint8_t prec,
         }
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Root-only cost search: the last interval [0,n-1] never needs a full value  */
+/* map, only the best way to combine two already-built child intervals.       */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    int valid;
+    uint16_t cost;
+    uint8_t mask, prec;
+    int split, op;
+    Frac fa, fb;
+    uint8_t maskA, precA, maskB, precB;
+    uint16_t costA, costB;
+} RootBest;
+
+static void root_try_pair(const CMap *A, const CSlot *sa, const CMap *B, const CSlot *sb,
+                          int split, int op, int track, Frac fa, Frac fb, RootBest *best)
+{
+    const CEnt *ea = &A->ents[sa->off];
+    const CEnt *eb = &B->ents[sb->off];
+    int pp = (op < 2) ? 1 : 2;
+    for (int qa = 0; qa < sa->count; qa++) {
+        int precA = ea[qa].key & 3;
+        uint16_t ca = (uint16_t)(ea[qa].cost + ((precA < pp) ? (1u << 5) : 0u));
+        for (int qb = 0; qb < sb->count; qb++) {
+            int precB = eb[qb].key & 3;
+            uint8_t rm = (uint8_t)((ea[qa].key >> 2) | (eb[qb].key >> 2) |
+                          (track ? (1u << op) : 0u));
+            if (track && rm != 15u) continue;
+            uint16_t cb = (uint16_t)(eb[qb].cost +
+                          (((precB < pp) || (precB == pp && (op == 1 || op == 3)))
+                           ? (1u << 5) : 0u));
+            uint16_t total = (uint16_t)(ca + cb + 1u);
+            if (!best->valid || total < best->cost) {
+                best->valid = 1;
+                best->cost = total;
+                best->mask = rm;
+                best->prec = (uint8_t)pp;
+                best->split = split;
+                best->op = op;
+                best->fa = fa;
+                best->fb = fb;
+                best->maskA = (uint8_t)(ea[qa].key >> 2);
+                best->precA = (uint8_t)precA;
+                best->costA = ea[qa].cost;
+                best->maskB = (uint8_t)(eb[qb].key >> 2);
+                best->precB = (uint8_t)precB;
+                best->costB = eb[qb].cost;
+            }
+        }
+    }
+}
+
+static void root_scan_kop(int n, int64_t target, int track, int split, int op,
+                          size_t start, size_t end, RootBest *best)
+{
+    CMap *A = &CDP[0][split];
+    CMap *B = &CDP[split + 1][n - 1];
+    Frac tf = frac_from_int(target);
+    if (op <= 2) {
+        if (end > A->cap) end = A->cap;
+        for (size_t ia = start; ia < end; ia++) {
+            if (g_cpu_abort) return;
+            const CSlot *sa = &A->slots[ia];
+            if (sa->den == 0) continue;
+            Frac fa = { sa->num, sa->den };
+            if (op == 0) {
+                Frac fb;
+                if (!frac_sub(tf, fa, &fb)) continue;
+                const CSlot *sb = cmap_find(B, &fb);
+                if (sb) root_try_pair(A, sa, B, sb, split, op, track, fa, fb, best);
+            } else if (op == 1) {
+                Frac fb;
+                if (!frac_sub(fa, tf, &fb)) continue;
+                const CSlot *sb = cmap_find(B, &fb);
+                if (sb) root_try_pair(A, sa, B, sb, split, op, track, fa, fb, best);
+            } else if (tf.n == 0) {
+                if (fa.n == 0) {
+                    for (size_t ib = 0; ib < B->cap; ib++) {
+                        if (g_cpu_abort) return;
+                        const CSlot *sb = &B->slots[ib];
+                        if (sb->den == 0) continue;
+                        Frac fb = { sb->num, sb->den };
+                        root_try_pair(A, sa, B, sb, split, op, track, fa, fb, best);
+                    }
+                } else {
+                    Frac fb = frac_from_int(0);
+                    const CSlot *sb = cmap_find(B, &fb);
+                    if (sb) root_try_pair(A, sa, B, sb, split, op, track, fa, fb, best);
+                }
+            } else if (fa.n != 0) {
+                Frac fb;
+                if (frac_div(tf, fa, &fb)) {
+                    const CSlot *sb = cmap_find(B, &fb);
+                    if (sb) root_try_pair(A, sa, B, sb, split, op, track, fa, fb, best);
+                }
+            }
+        }
+    } else {
+        if (end > B->cap) end = B->cap;
+        for (size_t ib = start; ib < end; ib++) {
+            if (g_cpu_abort) return;
+            const CSlot *sb = &B->slots[ib];
+            if (sb->den == 0) continue;
+            Frac fb = { sb->num, sb->den };
+            if (fb.n == 0) continue;
+            Frac fa;
+            if (!frac_mul(tf, fb, &fa)) continue;
+            const CSlot *sa = cmap_find(A, &fa);
+            if (sa) root_try_pair(A, sa, B, sb, split, op, track, fa, fb, best);
+        }
+    }
+}
+
+typedef struct {
+    int split, op;
+    size_t start, end;
+} RootTask;
+
+#ifdef _WIN32
+typedef struct {
+    int n, track;
+    int64_t target;
+    RootTask *tasks;
+    int ntasks;
+    volatile LONG next;
+    RootBest *results;
+} RootCtx;
+
+typedef struct {
+    RootCtx *ctx;
+    int idx;
+} RootThreadArg;
+
+static DWORD WINAPI root_thread_proc(LPVOID param)
+{
+    RootThreadArg *a = (RootThreadArg *)param;
+    RootCtx *c = a->ctx;
+    RootBest local;
+    memset(&local, 0, sizeof(local));
+    for (;;) {
+        if (g_cpu_abort) break;
+        LONG t = InterlockedIncrement(&c->next) - 1;
+        if (t >= c->ntasks) break;
+        RootTask *task = &c->tasks[t];
+        root_scan_kop(c->n, c->target, c->track, task->split, task->op,
+                      task->start, task->end, &local);
+    }
+    c->results[a->idx] = local;
+    return 0;
+}
+#endif
+
+static void root_find_best(int n, int64_t target, int track, RootBest *best)
+{
+    memset(best, 0, sizeof(*best));
+    if (n < 2) return;
+
+#ifdef _WIN32
+    const size_t CHUNK = 32768u;
+    int want = cpu_worker_count();
+    size_t ntasks = 0, totalcap = 0;
+    for (int split = 0; split < n - 1; split++) {
+        size_t ca = CDP[0][split].cap;
+        size_t cb = CDP[split + 1][n - 1].cap;
+        if (ca) ntasks += 3u * ((ca + CHUNK - 1u) / CHUNK);
+        if (cb) ntasks += (cb + CHUNK - 1u) / CHUNK;
+        totalcap += 3u * ca + cb;
+    }
+    if (ntasks == 0) return;
+    if (want > 1 && totalcap >= 100000u) {
+        RootTask *tasks = (RootTask *)malloc(ntasks * sizeof(RootTask));
+        if (tasks) {
+            size_t ti = 0;
+            for (int split = 0; split < n - 1; split++) {
+                size_t ca = CDP[0][split].cap;
+                size_t cb = CDP[split + 1][n - 1].cap;
+                for (int op = 0; op < 3; op++) {
+                    for (size_t s = 0; s < ca; s += CHUNK) {
+                        size_t e = s + CHUNK;
+                        if (e > ca) e = ca;
+                        tasks[ti].split = split;
+                        tasks[ti].op = op;
+                        tasks[ti].start = s;
+                        tasks[ti].end = e;
+                        ti++;
+                    }
+                }
+                for (size_t s = 0; s < cb; s += CHUNK) {
+                    size_t e = s + CHUNK;
+                    if (e > cb) e = cb;
+                    tasks[ti].split = split;
+                    tasks[ti].op = 3;
+                    tasks[ti].start = s;
+                    tasks[ti].end = e;
+                    ti++;
+                }
+            }
+            if (want > (int)ntasks) want = (int)ntasks;
+            RootBest *results = (RootBest *)calloc((size_t)want, sizeof(RootBest));
+            RootThreadArg *args = (RootThreadArg *)calloc((size_t)(want > 1 ? want - 1 : 1),
+                                                          sizeof(RootThreadArg));
+            HANDLE *handles = (HANDLE *)calloc((size_t)(want > 1 ? want - 1 : 1),
+                                               sizeof(HANDLE));
+            if (results && args && handles) {
+                RootCtx ctx;
+                memset(&ctx, 0, sizeof(ctx));
+                ctx.n = n;
+                ctx.track = track;
+                ctx.target = target;
+                ctx.tasks = tasks;
+                ctx.ntasks = (int)ntasks;
+                ctx.next = 0;
+                ctx.results = results;
+                int created = 0;
+                for (int i = 0; i < want - 1; i++) {
+                    args[created].ctx = &ctx;
+                    args[created].idx = created;
+                    HANDLE h = CreateThread(NULL, 0, root_thread_proc, &args[created], 0, NULL);
+                    if (h) handles[created++] = h;
+                }
+                RootBest mainbest;
+                memset(&mainbest, 0, sizeof(mainbest));
+                for (;;) {
+                    if (g_cpu_abort) break;
+                    LONG t = InterlockedIncrement(&ctx.next) - 1;
+                    if (t >= ctx.ntasks) break;
+                    RootTask *task = &tasks[t];
+                    root_scan_kop(n, target, track, task->split, task->op,
+                                  task->start, task->end, &mainbest);
+                }
+                results[want - 1] = mainbest;
+                if (created > 0)
+                    WaitForMultipleObjects((DWORD)created, handles, TRUE, INFINITE);
+                for (int i = 0; i < created; i++) CloseHandle(handles[i]);
+                for (int i = 0; i < created; i++) {
+                    if (results[i].valid && (!best->valid || results[i].cost < best->cost))
+                        *best = results[i];
+                }
+                if (results[want - 1].valid &&
+                    (!best->valid || results[want - 1].cost < best->cost))
+                    *best = results[want - 1];
+                free(results);
+                free(args);
+                free(handles);
+                free(tasks);
+                return;
+            }
+            free(results);
+            free(args);
+            free(handles);
+        }
+        free(tasks);
+    }
+#endif
+
+    for (int split = 0; split < n - 1; split++) {
+        for (int op = 0; op < 4; op++) {
+            size_t cap = (op == 3) ? CDP[split + 1][n - 1].cap : CDP[0][split].cap;
+            root_scan_kop(n, target, track, split, op, 0, cap, best);
+            if (g_cpu_abort) return;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1942,14 +2332,10 @@ static void flat_run_layer(FlatCtx *c, uint64_t total)
 {
     if (total == 0) return;
 #ifdef _WIN32
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    int nt = (int)si.dwNumberOfProcessors;
-    if (nt < 1) nt = 1;
-    if (nt > 16) nt = 16;
-    if (nt > 1 && total >= 200000) {
-        HANDLE handles[16];
-        FlatThreadArg args[16];
+    int nt = cpu_worker_count();
+    if (nt > 1 && total >= 65536) {
+        HANDLE handles[MAX_CPU_THREADS];
+        FlatThreadArg args[MAX_CPU_THREADS];
         int made = 0;
         for (int i = 0; i < nt; i++) {
             args[i].ctx = c;
@@ -2101,58 +2487,73 @@ static int solve_cpu(const Problem *p, int64_t target, int track, int concat,
     char full[512];
 
     if (optimize) {
-        int built = dp_build_cost(p->digits, p->n, track, concat, &combos);
-        if (time_out) *time_out = now_sec() - t0;
-        if (combos_out) *combos_out = combos;
+        int n = p->n;
+        if (track == 0 && (concat || n == 1)) {
+            int64_t cv = 0;
+            for (int i = 0; i < n; i++) cv = cv * 10 + p->digits[i];
+            if (cv == target) {
+                for (int i = 0; i < n; i++) expr[i] = (char)('0' + p->digits[i]);
+                expr[n] = 0;
+                if (time_out) *time_out = now_sec() - t0;
+                if (combos_out) *combos_out = 0;
+                if (verbose)
+                    fprintf(stderr, "[cpu] n=%d optimize=1 whole-number solution (0 parens, 0 operators)\n", n);
+                return 1;
+            }
+        }
+        int built = dp_build_cost(p->digits, n, track, concat, n - 1, &combos);
         if (!built) {
+            if (time_out) *time_out = now_sec() - t0;
+            if (combos_out) *combos_out = combos;
             for (int i = 0; i < MAXN; i++)
                 for (int j = 0; j < MAXN; j++) cmap_free(&CDP[i][j]);
             if (verbose) fprintf(stderr, "[cpu] aborted by fused GPU result\n");
             return 0;
         }
 
-        CSlot *s = cmap_find(&CDP[0][p->n - 1], &tgt);
-        uint16_t bestcost = 0xFFFFu;
-        uint8_t bestmask = 0, bestprec = 0;
-        if (s) {
-            const CEnt *e = &CDP[0][p->n - 1].ents[s->off];
-            for (int q = 0; q < s->count; q++) {
-                int em = e[q].key >> 2;
-                if (track && em != 15) continue;
-                if (e[q].cost < bestcost) {
-                    bestcost = e[q].cost;
-                    bestmask = (uint8_t)em;
-                    bestprec = (uint8_t)(e[q].key & 3);
+        RootBest rb;
+        root_find_best(n, target, track, &rb);
+        if (g_cpu_abort) {
+            if (time_out) *time_out = now_sec() - t0;
+            if (combos_out) *combos_out = combos;
+            for (int i = 0; i < MAXN; i++)
+                for (int j = 0; j < MAXN; j++) cmap_free(&CDP[i][j]);
+            if (verbose) fprintf(stderr, "[cpu] aborted by fused GPU result\n");
+            return 0;
+        }
+        if (rb.valid && rb.split >= 0) {
+            static const char ops[4] = { '+', '-', '*', '/' };
+            char lbuf[256], rbuf[256];
+            if (reconstruct_cost(0, rb.split, rb.fa, rb.maskA, rb.precA, rb.costA,
+                                 lbuf, sizeof(lbuf)) &&
+                reconstruct_cost(rb.split + 1, n - 1, rb.fb, rb.maskB, rb.precB, rb.costB,
+                                 rbuf, sizeof(rbuf))) {
+                int nw = snprintf(full, sizeof(full), "(%s%c%s)", lbuf, ops[rb.op], rbuf);
+                if (nw > 0 && (size_t)nw < sizeof(full)) {
+                    char minbuf[512];
+                    if (minimize_paren_string(full, minbuf, sizeof(minbuf)))
+                        snprintf(expr, exprsz, "%s", minbuf);
+                    else
+                        snprintf(expr, exprsz, "%s", full);
                     found = 1;
                 }
             }
         }
-        if (found) {
-            if (!reconstruct_cost(0, p->n - 1, tgt, bestmask, bestprec, bestcost,
-                                  full, sizeof(full))) {
-                /* Should never happen. */
-                found = 0;
-            } else {
-                char minbuf[512];
-                if (minimize_paren_string(full, minbuf, sizeof(minbuf)))
-                    snprintf(expr, exprsz, "%s", minbuf);
-                else
-                    snprintf(expr, exprsz, "%s", full);
-            }
-        }
+        if (time_out) *time_out = now_sec() - t0;
+        if (combos_out) *combos_out = combos;
         if (verbose) {
             size_t total_slots = 0, total_used = 0;
-            for (int i = 0; i < p->n; i++)
-                for (int j = 0; j < p->n; j++) {
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++) {
                     total_slots += CDP[i][j].cap;
                     for (size_t k = 0; k < CDP[i][j].cap; k++)
                         if (CDP[i][j].slots[k].den != 0) total_used++;
                 }
-            fprintf(stderr, "[cpu] n=%d nodes(pair-combines)=%llu map_slots=%zu map_values=%zu dp_time=%.3fs optimize=1",
-                    p->n, (unsigned long long)combos, total_slots, total_used, *time_out);
+            fprintf(stderr, "[cpu] n=%d nodes(pair-combines)=%llu map_slots=%zu map_values=%zu dp_time=%.3fs optimize=1 root_only=1",
+                    n, (unsigned long long)combos, total_slots, total_used, *time_out);
             if (found)
                 fprintf(stderr, " best_parens=%u best_operators=%u",
-                        (unsigned)(bestcost >> 5), (unsigned)(bestcost & 31u));
+                        (unsigned)(rb.cost >> 5), (unsigned)(rb.cost & 31u));
             fprintf(stderr, "\n");
         }
         for (int i = 0; i < MAXN; i++)
