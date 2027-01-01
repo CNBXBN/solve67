@@ -49,6 +49,9 @@
    single compute unit; launching kernels on those devices crashes inside the
    driver.  Ignore them and fall back to CPU when nothing better exists. */
 #define GPU_MIN_COMPUTE_UNITS 2
+/* After the fast zero-parenthesis search fails, use the exact CPU cost DP
+   before OpenCL for short inputs where the DP is still tiny. */
+#define CPU_OPT_DP_FIRST_MAXN 8
 
 /* ------------------------------------------------------------------------- */
 /* timing                                                                     */
@@ -649,6 +652,348 @@ static void expr_symbol_stats(const char *expr, int *paren_pairs, int *op_count)
     }
     if (paren_pairs) *paren_pairs = pp;
     if (op_count) *op_count = oc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Cost-optimal CPU DP                                                        */
+/* State: value -> Pareto set of (operator mask, root precedence, cost),      */
+/* where cost = (parenthesis pairs << 5) | operator count.  Higher root       */
+/* precedence is always at least as good as a lower one when embedded in a    */
+/* parent expression, and a used-operator superset is at least as good as a    */
+/* subset for satisfying "all four operators".                                */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    uint8_t key;    /* (mask << 2) | precedence; precedence: 1=add, 2=mul, 3=atom */
+    uint16_t cost;  /* (paren pairs << 5) | operator count */
+} CEnt;
+
+typedef struct {
+    int64_t num, den;
+    uint32_t off;   /* offset of this value's entries in CMap.ents */
+    uint16_t count;
+    uint16_t cap;   /* allocated entry capacity at off */
+} CSlot;
+
+typedef struct {
+    CSlot *slots;
+    size_t cap, used;
+    CEnt *ents;
+    size_t nent, ecap;
+} CMap;
+
+static CMap CDP[MAXN][MAXN];
+
+static void cmap_init(CMap *m, size_t cap)
+{
+    if (cap < 8) cap = 8;
+    m->cap = cap; m->used = 0;
+    m->slots = (CSlot *)calloc(cap, sizeof(CSlot));
+    if (!m->slots) { fprintf(stderr, "out of memory\n"); exit(2); }
+    m->ents = NULL; m->nent = 0; m->ecap = 0;
+}
+
+static void cmap_free(CMap *m)
+{
+    free(m->slots);
+    free(m->ents);
+    m->slots = NULL; m->ents = NULL;
+    m->cap = m->used = m->nent = m->ecap = 0;
+}
+
+static void cmap_grow(CMap *m)
+{
+    size_t oldcap = m->cap;
+    CSlot *old = m->slots;
+    size_t newcap = oldcap ? oldcap * 2 : 8;
+    m->slots = (CSlot *)calloc(newcap, sizeof(CSlot));
+    if (!m->slots) { fprintf(stderr, "out of memory\n"); exit(2); }
+    m->cap = newcap;
+    m->used = 0;
+    for (size_t i = 0; i < oldcap; i++) {
+        if (old[i].den == 0) continue;
+        size_t mask = newcap - 1;
+        size_t pos = (size_t)hash_frac(old[i].num, old[i].den) & mask;
+        while (m->slots[pos].den != 0) pos = (pos + 1) & mask;
+        m->slots[pos] = old[i];
+        m->used++;
+    }
+    free(old);
+}
+
+static CSlot *cmap_find(CMap *m, const Frac *v)
+{
+    if (!m->cap) return NULL;
+    size_t mask = m->cap - 1;
+    size_t pos = (size_t)hash_frac(v->n, v->d) & mask;
+    for (;;) {
+        CSlot *s = &m->slots[pos];
+        if (s->den == 0) return NULL;
+        if (s->num == v->n && s->den == v->d) return s;
+        pos = (pos + 1) & mask;
+    }
+}
+
+static CSlot *cmap_slot(CMap *m, const Frac *v)
+{
+    if ((m->used + 1) * 10 >= m->cap * 7) cmap_grow(m);
+    size_t mask = m->cap - 1;
+    size_t pos = (size_t)hash_frac(v->n, v->d) & mask;
+    for (;;) {
+        CSlot *s = &m->slots[pos];
+        if (s->den == 0) {
+            s->num = v->n; s->den = v->d;
+            s->off = 0; s->count = 0; s->cap = 0;
+            m->used++;
+            return s;
+        }
+        if (s->num == v->n && s->den == v->d) return s;
+        pos = (pos + 1) & mask;
+    }
+}
+
+static void cmap_add(CMap *m, const Frac *v, uint8_t mask, uint8_t prec, uint16_t cost)
+{
+    CSlot *s = cmap_slot(m, v);
+    uint8_t key = (uint8_t)((mask << 2) | prec);
+
+    for (uint16_t q = 0; q < s->count; q++) {
+        const CEnt *e = &m->ents[s->off + q];
+        int em = e->key >> 2, ep = e->key & 3;
+        if ((em & mask) == mask && ep >= prec && e->cost <= cost) return;
+    }
+
+    uint16_t q = 0;
+    while (q < s->count) {
+        const CEnt *e = &m->ents[s->off + q];
+        int em = e->key >> 2, ep = e->key & 3;
+        if ((mask & em) == em && prec >= ep && cost <= e->cost) {
+            s->count--;
+            m->ents[s->off + q] = m->ents[s->off + s->count];
+        } else {
+            q++;
+        }
+    }
+
+    if (s->count == s->cap) {
+        uint16_t newcap = s->cap ? (uint16_t)(s->cap * 2) : (uint16_t)2;
+        if (m->nent + newcap > m->ecap) {
+            size_t nc = m->ecap ? m->ecap : 16;
+            while (nc < m->nent + newcap) nc *= 2;
+            CEnt *ne = (CEnt *)realloc(m->ents, nc * sizeof(CEnt));
+            if (!ne) { fprintf(stderr, "out of memory\n"); exit(2); }
+            m->ents = ne; m->ecap = nc;
+        }
+        uint32_t newoff = (uint32_t)m->nent;
+        if (s->count > 0)
+            memcpy(&m->ents[newoff], &m->ents[s->off], (size_t)s->count * sizeof(CEnt));
+        m->nent += newcap;
+        s->off = newoff;
+        s->cap = newcap;
+    }
+    m->ents[s->off + s->count].key = key;
+    m->ents[s->off + s->count].cost = cost;
+    s->count++;
+}
+
+static void dp_build_cost(const int *dig, int n, int track, int concat, uint64_t *combos_out)
+{
+    uint64_t combos = 0;
+    g_track = track;
+    g_concat = concat;
+    g_n = n;
+    for (int i = 0; i < n; i++) g_dig[i] = dig[i];
+
+    for (int len = 1; len <= n; len++) {
+        for (int i = 0; i + len <= n; i++) {
+            int j = i + len - 1;
+            CMap *M = &CDP[i][j];
+            cmap_init(M, len == 1 ? 8 : 16);
+            if (concat || len == 1) {
+                Frac v = frac_from_int(chunk_value_int(dig, i, j));
+                cmap_add(M, &v, 0, 3, 0);
+            }
+            if (len == 1) continue;
+            for (int k = i; k < j; k++) {
+                CMap *A = &CDP[i][k], *B = &CDP[k + 1][j];
+                for (size_t ia = 0; ia < A->cap; ia++) {
+                    CSlot *sa = &A->slots[ia];
+                    if (sa->den == 0) continue;
+                    Frac fa = { sa->num, sa->den };
+                    for (size_t ib = 0; ib < B->cap; ib++) {
+                        CSlot *sb = &B->slots[ib];
+                        if (sb->den == 0) continue;
+                        Frac fb = { sb->num, sb->den };
+                        combos++;
+                        for (int op = 0; op < 4; op++) {
+                            Frac r; int ok = 0;
+                            switch (op) {
+                                case 0: ok = frac_add(fa, fb, &r); break;
+                                case 1: ok = frac_sub(fa, fb, &r); break;
+                                case 2: ok = frac_mul(fa, fb, &r); break;
+                                case 3: ok = frac_div(fa, fb, &r); break;
+                            }
+                            if (!ok) continue;
+                            uint8_t pp = (op < 2) ? 1u : 2u;
+                            uint8_t am[16], bm[16];
+                            uint16_t av[16], bv[16];
+                            int na = 0, nb = 0;
+                            const CEnt *ea = &A->ents[sa->off];
+                            for (int q = 0; q < sa->count; q++) {
+                                int prec = ea[q].key & 3;
+                                uint8_t mask = (uint8_t)(ea[q].key >> 2);
+                                uint16_t c = (uint16_t)(ea[q].cost +
+                                              ((prec < (int)pp) ? (1u << 5) : 0u));
+                                int f = -1;
+                                for (int z = 0; z < na; z++) if (am[z] == mask) { f = z; break; }
+                                if (f < 0) { am[na] = mask; av[na] = c; na++; }
+                                else if (c < av[f]) av[f] = c;
+                            }
+                            const CEnt *eb = &B->ents[sb->off];
+                            for (int q = 0; q < sb->count; q++) {
+                                int prec = eb[q].key & 3;
+                                uint8_t mask = (uint8_t)(eb[q].key >> 2);
+                                int extra = (prec < (int)pp) ||
+                                            (prec == (int)pp && (op == 1 || op == 3));
+                                uint16_t c = (uint16_t)(eb[q].cost + (extra ? (1u << 5) : 0u));
+                                int f = -1;
+                                for (int z = 0; z < nb; z++) if (bm[z] == mask) { f = z; break; }
+                                if (f < 0) { bm[nb] = mask; bv[nb] = c; nb++; }
+                                else if (c < bv[f]) bv[f] = c;
+                            }
+                            for (int x = 0; x < na; x++) {
+                                for (int y = 0; y < nb; y++) {
+                                    uint8_t rm = (uint8_t)(am[x] | bm[y] |
+                                                 (track ? (1u << op) : 0u));
+                                    uint16_t total = (uint16_t)(av[x] + bv[y] + 1u);
+                                    cmap_add(M, &r, rm, pp, total);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (combos_out) *combos_out = combos;
+}
+
+static int reconstruct_cost(int i, int j, Frac val, uint8_t mask, uint8_t prec,
+                            uint16_t cost, char *out, size_t outsz);
+
+static int try_cost_pair(int i, int j, int k, Frac fa, Frac fb, int op,
+                         uint8_t mask, uint8_t prec, uint16_t cost,
+                         char *out, size_t outsz)
+{
+    CMap *A = &CDP[i][k], *B = &CDP[k + 1][j];
+    CSlot *sa = cmap_find(A, &fa);
+    CSlot *sb = cmap_find(B, &fb);
+    if (!sa || !sb) return 0;
+
+    uint8_t pp = (op < 2) ? 1u : 2u;
+    uint8_t opbit = g_track ? (uint8_t)(1u << op) : 0u;
+    const CEnt *ea = &A->ents[sa->off];
+    const CEnt *eb = &B->ents[sb->off];
+    static const char ops[4] = { '+', '-', '*', '/' };
+
+    for (int qa = 0; qa < sa->count; qa++) {
+        int precA = ea[qa].key & 3;
+        uint8_t maskA = (uint8_t)(ea[qa].key >> 2);
+        uint16_t costA = (uint16_t)(ea[qa].cost +
+                          ((precA < (int)pp) ? (1u << 5) : 0u));
+        if (costA > cost) continue;
+        for (int qb = 0; qb < sb->count; qb++) {
+            int precB = eb[qb].key & 3;
+            uint8_t maskB = (uint8_t)(eb[qb].key >> 2);
+            if ((uint8_t)(maskA | maskB | opbit) != mask) continue;
+            int extra = (precB < (int)pp) ||
+                        (precB == (int)pp && (op == 1 || op == 3));
+            uint16_t costB = (uint16_t)(eb[qb].cost + (extra ? (1u << 5) : 0u));
+            if ((uint16_t)(costA + costB + 1u) != cost) continue;
+            if (pp != prec) continue;
+
+            char lbuf[256], rbuf[256];
+            if (!reconstruct_cost(i, k, fa, maskA, (uint8_t)precA, ea[qa].cost,
+                                  lbuf, sizeof(lbuf))) continue;
+            if (!reconstruct_cost(k + 1, j, fb, maskB, (uint8_t)precB, eb[qb].cost,
+                                  rbuf, sizeof(rbuf))) continue;
+            int nw = snprintf(out, outsz, "(%s%c%s)", lbuf, ops[op], rbuf);
+            return nw > 0 && (size_t)nw < outsz;
+        }
+    }
+    return 0;
+}
+
+static int reconstruct_cost(int i, int j, Frac val, uint8_t mask, uint8_t prec,
+                            uint16_t cost, char *out, size_t outsz)
+{
+    if ((g_concat || i == j) && mask == 0 && prec == 3 && cost == 0) {
+        int64_t cv = chunk_value_int(g_dig, i, j);
+        if (val.d == 1 && val.n == cv) {
+            if (j - i + 1 >= (int)outsz) return 0;
+            int p = 0;
+            for (int k = i; k <= j; k++) out[p++] = (char)('0' + g_dig[k]);
+            out[p] = 0;
+            return 1;
+        }
+    }
+    if (i == j) return 0;
+
+    for (int k = i; k < j; k++) {
+        CMap *A = &CDP[i][k], *B = &CDP[k + 1][j];
+        for (int op = 0; op < 4; op++) {
+            uint8_t pp = (op < 2) ? 1u : 2u;
+            if (pp != prec) continue;
+
+            if (op == 0 || op == 1) {
+                for (size_t ia = 0; ia < A->cap; ia++) {
+                    const CSlot *sa = &A->slots[ia];
+                    if (sa->den == 0) continue;
+                    Frac fa = { sa->num, sa->den }, fb;
+                    int ok = (op == 0) ? frac_sub(val, fa, &fb)
+                                       : frac_sub(fa, val, &fb);
+                    if (ok && try_cost_pair(i, j, k, fa, fb, op, mask, prec, cost,
+                                            out, outsz)) return 1;
+                }
+            } else if (op == 2) {
+                for (size_t ia = 0; ia < A->cap; ia++) {
+                    const CSlot *sa = &A->slots[ia];
+                    if (sa->den == 0) continue;
+                    Frac fa = { sa->num, sa->den }, fb;
+                    if (val.n == 0) {
+                        if (fa.n == 0) {
+                            for (size_t ib = 0; ib < B->cap; ib++) {
+                                const CSlot *sb = &B->slots[ib];
+                                if (sb->den == 0) continue;
+                                Frac b2 = { sb->num, sb->den };
+                                if (try_cost_pair(i, j, k, fa, b2, op, mask, prec, cost,
+                                                  out, outsz)) return 1;
+                            }
+                        } else {
+                            fb = frac_from_int(0);
+                            if (try_cost_pair(i, j, k, fa, fb, op, mask, prec, cost,
+                                              out, outsz)) return 1;
+                        }
+                    } else if (fa.n != 0) {
+                        if (frac_div(val, fa, &fb) &&
+                            try_cost_pair(i, j, k, fa, fb, op, mask, prec, cost,
+                                          out, outsz)) return 1;
+                    }
+                }
+            } else {
+                for (size_t ib = 0; ib < B->cap; ib++) {
+                    const CSlot *sb = &B->slots[ib];
+                    if (sb->den == 0) continue;
+                    Frac fb = { sb->num, sb->den };
+                    if (fb.n == 0) continue;
+                    Frac fa;
+                    if (frac_mul(val, fb, &fa) &&
+                        try_cost_pair(i, j, k, fa, fb, op, mask, prec, cost,
+                                      out, outsz)) return 1;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1314,19 +1659,401 @@ static int parse_digits(const char *s, Problem *p)
     return 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Fast zero-parenthesis search: split digits into numbers, then enumerate    */
+/* operator symbols by increasing operator count.  Because no expression can   */
+/* use fewer than zero parenthesis pairs, the first layer that yields a       */
+/* solution already proves both criteria minimal: 0 pairs, fewest operators.  */
+/* ------------------------------------------------------------------------- */
+#define FLAT_MODP 2305843009213693951ULL
+
+static inline uint64_t flat_addm(uint64_t a, uint64_t b)
+{
+    uint64_t r = a + b;
+    if (r >= FLAT_MODP) r -= FLAT_MODP;
+    return r;
+}
+
+static inline uint64_t flat_subm(uint64_t a, uint64_t b)
+{
+    return a >= b ? a - b : a + FLAT_MODP - b;
+}
+
+static inline uint64_t flat_mulm(uint64_t a, uint64_t b)
+{
+    __uint128_t p = (__uint128_t)a * b;
+    uint64_t lo = (uint64_t)p & FLAT_MODP;
+    uint64_t hi = (uint64_t)(p >> 61);
+    uint64_t r = lo + hi;
+    r = (r & FLAT_MODP) + (r >> 61);
+    if (r >= FLAT_MODP) r -= FLAT_MODP;
+    return r;
+}
+
+static uint64_t flat_invm(uint64_t a)
+{
+    uint64_t e = FLAT_MODP - 2u, r = 1u;
+    while (e) {
+        if (e & 1u) r = flat_mulm(r, a);
+        a = flat_mulm(a, a);
+        e >>= 1;
+    }
+    return r;
+}
+
+typedef struct {
+    int n, k, track, concat;
+    const int *dig;
+    Frac tgt;
+    uint64_t target_mod;
+    int64_t cv[MAXN][MAXN];
+    uint64_t cm[MAXN][MAXN];
+    uint64_t ci[MAXN][MAXN];
+    uint16_t parts[2048];
+    int nparts;
+    char *out;
+    size_t outsz;
+#ifdef _WIN32
+    volatile LONG found;
+#else
+    volatile int found;
+#endif
+} FlatCtx;
+
+static int flat_try_win(FlatCtx *c, const char *s)
+{
+#ifdef _WIN32
+    if (InterlockedCompareExchange(&c->found, 1, 0) != 0) return 0;
+#else
+    if (c->found) return 0;
+    c->found = 1;
+#endif
+    snprintf(c->out, c->outsz, "%s", s);
+    return 1;
+}
+
+static int flat_exact_ok(const int64_t *cv, int k, uint32_t code, const Frac *tgt)
+{
+    Frac sumv = frac_from_int(0), termv = frac_from_int(cv[0]), r;
+    int pend = 0;
+    uint32_t x = code;
+    for (int i = 0; i < k; i++) {
+        int op = (int)(x & 3u); x >>= 2;
+        if (op < 2) {
+            int ok = pend ? frac_sub(sumv, termv, &r) : frac_add(sumv, termv, &r);
+            if (!ok) return 0;
+            sumv = r; pend = op; termv = frac_from_int(cv[i + 1]);
+        } else if (op == 2) {
+            if (!frac_mul(termv, frac_from_int(cv[i + 1]), &r)) return 0;
+            termv = r;
+        } else {
+            if (cv[i + 1] == 0) return 0;
+            if (!frac_div(termv, frac_from_int(cv[i + 1]), &r)) return 0;
+            termv = r;
+        }
+    }
+    if (!(pend ? frac_sub(sumv, termv, &r) : frac_add(sumv, termv, &r))) return 0;
+    return frac_eq(r, *tgt);
+}
+
+static void flat_scan_range(FlatCtx *c, uint64_t start, uint64_t end)
+{
+    const int n = c->n, k = c->k;
+    const int sh = 2 * k;
+    const uint64_t codes = 1ULL << sh;
+    const uint64_t codeMask = codes - 1u;
+    uint64_t idx = start;
+    uint32_t pi = (uint32_t)(idx >> sh);
+    uint32_t code = (uint32_t)(idx & codeMask);
+
+    while (idx < end && !c->found) {
+        if (pi >= (uint32_t)c->nparts) return;
+        uint16_t pm = c->parts[pi];
+        int64_t cval[MAXN];
+        uint64_t cmv[MAXN], civ[MAXN];
+        int ci = 0, s = 0;
+        for (int g = 0; g < n; g++) {
+            if (g == n - 1 || ((pm >> g) & 1u)) {
+                cval[ci] = c->cv[s][g];
+                cmv[ci] = c->cm[s][g];
+                civ[ci] = c->ci[s][g];
+                ci++;
+                s = g + 1;
+            }
+        }
+        uint64_t partRemain = codes - code;
+        uint64_t rangeRemain = end - idx;
+        uint64_t take = partRemain < rangeRemain ? partRemain : rangeRemain;
+        uint32_t codeEnd = code + (uint32_t)take;
+
+        for (; code < codeEnd; code++, idx++) {
+            if (c->found) return;
+            uint64_t sum = 0, term = cmv[0];
+            int pend = 0, bad = 0;
+            uint32_t x = code, used = 0;
+            for (int i = 0; i < k; i++) {
+                int op = (int)(x & 3u); x >>= 2;
+                if (c->track) used |= 1u << op;
+                if (op < 2) {
+                    sum = pend ? flat_subm(sum, term) : flat_addm(sum, term);
+                    pend = op;
+                    term = cmv[i + 1];
+                } else if (op == 2) {
+                    term = flat_mulm(term, cmv[i + 1]);
+                } else {
+                    if (cmv[i + 1] == 0) { bad = 1; break; }
+                    term = flat_mulm(term, civ[i + 1]);
+                }
+            }
+            if (bad) continue;
+            sum = pend ? flat_subm(sum, term) : flat_addm(sum, term);
+            if (sum != c->target_mod) continue;
+            if (c->track && used != 15u) continue;
+            if (!flat_exact_ok(cval, k, code, &c->tgt)) continue;
+
+            char buf[64];
+            int p = 0;
+            uint32_t y = code;
+            for (int g = 0; g < n; g++) {
+                buf[p++] = (char)('0' + c->dig[g]);
+                if (g < n - 1 && ((pm >> g) & 1u)) {
+                    int op = (int)(y & 3u); y >>= 2;
+                    buf[p++] = "+-*/"[op];
+                }
+            }
+            buf[p] = 0;
+            if ((size_t)p >= c->outsz) continue;
+            if (flat_try_win(c, buf)) return;
+        }
+        pi++;
+        code = 0;
+    }
+}
+
+#ifdef _WIN32
+typedef struct {
+    FlatCtx *ctx;
+    uint64_t start, end;
+} FlatThreadArg;
+
+static DWORD WINAPI flat_thread_proc(LPVOID param)
+{
+    FlatThreadArg *a = (FlatThreadArg *)param;
+    flat_scan_range(a->ctx, a->start, a->end);
+    return 0;
+}
+#endif
+
+static void flat_run_layer(FlatCtx *c, uint64_t total)
+{
+    if (total == 0) return;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int nt = (int)si.dwNumberOfProcessors;
+    if (nt < 1) nt = 1;
+    if (nt > 16) nt = 16;
+    if (nt > 1 && total >= 200000) {
+        HANDLE handles[16];
+        FlatThreadArg args[16];
+        int made = 0;
+        for (int i = 0; i < nt; i++) {
+            args[i].ctx = c;
+            args[i].start = total * (uint64_t)i / (uint64_t)nt;
+            args[i].end = total * (uint64_t)(i + 1) / (uint64_t)nt;
+            if (args[i].start == args[i].end) continue;
+            HANDLE h = CreateThread(NULL, 0, flat_thread_proc, &args[i], 0, NULL);
+            if (h) handles[made++] = h;
+            else flat_scan_range(c, args[i].start, args[i].end);
+        }
+        if (made > 0) WaitForMultipleObjects((DWORD)made, handles, TRUE, INFINITE);
+        for (int i = 0; i < made; i++) CloseHandle(handles[i]);
+        return;
+    }
+#endif
+    flat_scan_range(c, 0, total);
+}
+
+static int solve_cpu_flat(const Problem *p, int64_t target, int track, int concat,
+                          char *expr, size_t exprsz, int verbose, double *time_out)
+{
+    double t0 = now_sec();
+    FlatCtx c;
+    memset(&c, 0, sizeof(c));
+    c.n = p->n;
+    c.dig = p->digits;
+    c.track = track;
+    c.concat = concat;
+    c.tgt = frac_from_int(target);
+    int64_t tm = target % (int64_t)FLAT_MODP;
+    if (tm < 0) tm += (int64_t)FLAT_MODP;
+    c.target_mod = (uint64_t)tm;
+    c.out = expr;
+    c.outsz = exprsz;
+
+    for (int i = 0; i < p->n; i++) {
+        int64_t v = 0;
+        for (int j = i; j < p->n; j++) {
+            v = v * 10 + p->digits[j];
+            c.cv[i][j] = v;
+            c.cm[i][j] = (uint64_t)v % FLAT_MODP;
+            c.ci[i][j] = c.cm[i][j] ? flat_invm(c.cm[i][j]) : 0;
+        }
+    }
+
+    int ngaps = p->n - 1;
+    uint32_t allparts = 1u << ngaps;
+    for (int k = 0; k <= ngaps; k++) {
+        if (!concat && k != ngaps) continue;
+        if (track && k < 4) continue;
+        int np = 0;
+        for (uint32_t mask = 0; mask < allparts; mask++) {
+            if (__builtin_popcount(mask) == (unsigned)k) c.parts[np++] = (uint16_t)mask;
+        }
+        if (np == 0) continue;
+        c.nparts = np;
+        c.k = k;
+        uint64_t codes = 1ULL << (2 * k);
+        flat_run_layer(&c, (uint64_t)np * codes);
+        if (c.found) {
+            double dt = now_sec() - t0;
+            if (time_out) *time_out = dt;
+            if (verbose)
+                fprintf(stderr, "[cpu-flat] found operators=%d (0 parenthesis pairs), time=%.3fs\n", k, dt);
+            return 1;
+        }
+    }
+    double dt = now_sec() - t0;
+    if (time_out) *time_out = dt;
+    if (verbose)
+        fprintf(stderr, "[cpu-flat] no zero-parenthesis solution (%.3fs)\n", dt);
+    return 0;
+}
+
+/* Bounded value-only DP.  Returns:
+     0 = pair budget exceeded (unknown)
+     1 = finished and the target is unreachable (proved impossible)
+     2 = finished and the target is reachable
+   When the budget is exceeded callers must fall back to an exact method. */
+static Map VDP_scratch[MAXN][MAXN];
+
+static void value_dp_cleanup(int n)
+{
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++) map_free(&VDP_scratch[i][j]);
+}
+
+static int value_probe(const Problem *p, int64_t target, uint64_t pair_cap)
+{
+    int n = p->n;
+    uint64_t pairs = 0;
+    for (int len = 1; len <= n; len++) {
+        for (int i = 0; i + len <= n; i++) {
+            int j = i + len - 1;
+            Map *M = &VDP_scratch[i][j];
+            map_init(M, len == 1 ? 8 : 16);
+            Frac lit = frac_from_int(chunk_value_int(p->digits, i, j));
+            map_add(M, &lit, 1);
+            if (len == 1) continue;
+            for (int k = i; k < j; k++) {
+                Map *A = &VDP_scratch[i][k], *B = &VDP_scratch[k + 1][j];
+                for (size_t ia = 0; ia < A->cap; ia++) {
+                    const Slot *sa = &A->slots[ia];
+                    if (sa->den == 0) continue;
+                    Frac fa = { sa->num, sa->den };
+                    for (size_t ib = 0; ib < B->cap; ib++) {
+                        const Slot *sb = &B->slots[ib];
+                        if (sb->den == 0) continue;
+                        pairs++;
+                        if (pairs > pair_cap) {
+                            value_dp_cleanup(n);
+                            return 0;
+                        }
+                        Frac fb = { sb->num, sb->den }, r;
+                        if (frac_add(fa, fb, &r)) map_add(M, &r, 1);
+                        if (frac_sub(fa, fb, &r)) map_add(M, &r, 1);
+                        if (frac_mul(fa, fb, &r)) map_add(M, &r, 1);
+                        if (fb.n != 0 && frac_div(fa, fb, &r)) map_add(M, &r, 1);
+                    }
+                }
+            }
+        }
+    }
+    Frac tgt = frac_from_int(target);
+    int found = map_find(&VDP_scratch[0][n - 1], &tgt) != NULL;
+    value_dp_cleanup(n);
+    return found ? 2 : 1;
+}
+
 static int solve_cpu(const Problem *p, int64_t target, int track, int concat,
-                     char *expr, size_t exprsz, int verbose,
+                     int optimize, char *expr, size_t exprsz, int verbose,
                      double *time_out, uint64_t *combos_out)
 {
     double t0 = now_sec();
     uint64_t combos = 0;
+    Frac tgt = frac_from_int(target);
+    int found = 0;
+    char full[512];
+
+    if (optimize) {
+        dp_build_cost(p->digits, p->n, track, concat, &combos);
+        if (time_out) *time_out = now_sec() - t0;
+        if (combos_out) *combos_out = combos;
+
+        CSlot *s = cmap_find(&CDP[0][p->n - 1], &tgt);
+        uint16_t bestcost = 0xFFFFu;
+        uint8_t bestmask = 0, bestprec = 0;
+        if (s) {
+            const CEnt *e = &CDP[0][p->n - 1].ents[s->off];
+            for (int q = 0; q < s->count; q++) {
+                int em = e[q].key >> 2;
+                if (track && em != 15) continue;
+                if (e[q].cost < bestcost) {
+                    bestcost = e[q].cost;
+                    bestmask = (uint8_t)em;
+                    bestprec = (uint8_t)(e[q].key & 3);
+                    found = 1;
+                }
+            }
+        }
+        if (found) {
+            if (!reconstruct_cost(0, p->n - 1, tgt, bestmask, bestprec, bestcost,
+                                  full, sizeof(full))) {
+                /* Should never happen. */
+                found = 0;
+            } else {
+                char minbuf[512];
+                if (minimize_paren_string(full, minbuf, sizeof(minbuf)))
+                    snprintf(expr, exprsz, "%s", minbuf);
+                else
+                    snprintf(expr, exprsz, "%s", full);
+            }
+        }
+        if (verbose) {
+            size_t total_slots = 0, total_used = 0;
+            for (int i = 0; i < p->n; i++)
+                for (int j = 0; j < p->n; j++) {
+                    total_slots += CDP[i][j].cap;
+                    for (size_t k = 0; k < CDP[i][j].cap; k++)
+                        if (CDP[i][j].slots[k].den != 0) total_used++;
+                }
+            fprintf(stderr, "[cpu] n=%d nodes(pair-combines)=%llu map_slots=%zu map_values=%zu dp_time=%.3fs optimize=1",
+                    p->n, (unsigned long long)combos, total_slots, total_used, *time_out);
+            if (found)
+                fprintf(stderr, " best_parens=%u best_operators=%u",
+                        (unsigned)(bestcost >> 5), (unsigned)(bestcost & 31u));
+            fprintf(stderr, "\n");
+        }
+        for (int i = 0; i < p->n; i++)
+            for (int j = 0; j < p->n; j++) cmap_free(&CDP[i][j]);
+        return found;
+    }
+
     dp_build(p->digits, p->n, track, concat, &combos);
     if (time_out) *time_out = now_sec() - t0;
     if (combos_out) *combos_out = combos;
 
-    Frac tgt = frac_from_int(target);
     Slot *s = map_find(&DP[0][p->n - 1], &tgt);
-    int found = 0;
     if (s) {
         if (track) {
             found = (s->masks & (uint16_t)(1u << 15)) != 0;
@@ -1336,7 +2063,6 @@ static int solve_cpu(const Problem *p, int64_t target, int track, int concat,
     }
     if (found) {
         int want = track ? 15 : 0;
-        char full[512];
         if (!reconstruct(0, p->n - 1, tgt, want, full, sizeof(full))) {
             /* Should never happen. */
             found = 0;
@@ -1757,11 +2483,45 @@ int main(int argc, char **argv)
         char expr[512]; expr[0] = 0;
         int ok = 0;
         int via_gpu = 0;
+        int via_flat = 0;
         double tg = 0.0, tc = 0.0;
         uint32_t scanned = 0;
         uint64_t combos = 0;
+        double t_problem = now_sec();
 
-        if (use_gpu && p->n <= GPU_MAXN) {
+        if (optimize) {
+            double t0 = now_sec();
+            if (solve_cpu_flat(p, target, track, concat, expr, sizeof(expr), verbose, &tc)) {
+                ok = 1;
+                via_flat = 1;
+                tc = now_sec() - t0;
+            } else {
+                tc = now_sec() - t0;
+            }
+        }
+
+        int proved_impossible = 0;
+        int value_state = 0;
+        if (optimize && !ok && p->n >= 8) {
+            double t0 = now_sec();
+            value_state = value_probe(p, target, 650000);
+            tc = now_sec() - t0;
+            if (value_state == 1) proved_impossible = 1;
+            if (verbose)
+                fprintf(stderr, "[cpu-value] %s (%.3fs)\n",
+                        value_state == 1 ? "proved impossible" :
+                        value_state == 2 ? "target reachable within budget" :
+                        "value-DP budget exceeded", tc);
+        }
+
+        int cpu_early = (optimize && (p->n <= CPU_OPT_DP_FIRST_MAXN || value_state == 2));
+        if (!ok && !proved_impossible && cpu_early) {
+            double t0 = now_sec();
+            ok = solve_cpu(p, target, track, concat, optimize, expr, sizeof(expr), verbose, &tc, &combos);
+            tc = now_sec() - t0;
+        }
+
+        if (!ok && !proved_impossible && !cpu_early && use_gpu && p->n <= GPU_MAXN) {
             double t0 = now_sec();
             if (solve_gpu(p, target, track, concat, optimize, gpu_device, chunk, gpu_max, verbose,
                           expr, sizeof(expr), &tg, &scanned)) {
@@ -1771,8 +2531,8 @@ int main(int argc, char **argv)
                 if (verbose) fprintf(stderr, "[gpu] no solution found by GPU scan; running exact CPU DP fallback\n");
             }
         }
-        if (!ok) {
-            ok = solve_cpu(p, target, track, concat, expr, sizeof(expr), verbose, &tc, &combos);
+        if (!ok && !proved_impossible && !cpu_early) {
+            ok = solve_cpu(p, target, track, concat, optimize, expr, sizeof(expr), verbose, &tc, &combos);
         }
 
         if (ok) {
@@ -1782,12 +2542,12 @@ int main(int argc, char **argv)
             printf("%s = %lld    ; digits=%s ops=%s parens=%d operators=%d source=%s time=%.3fs\n",
                    expr, (long long)target, p->label,
                    track ? "all-four" : "any", pp, oc,
-                   via_gpu ? "gpu" : "cpu-dp",
-                   via_gpu ? tg : tc);
+                   via_flat ? "cpu-flat" : (via_gpu ? "gpu" : "cpu-dp"),
+                   now_sec() - t_problem);
         } else {
             failed++;
             printf("NO SOLUTION   ; digits=%s target=%lld ops=%s time=%.3fs\n",
-                   p->label, (long long)target, track ? "all-four" : "any", tc);
+                   p->label, (long long)target, track ? "all-four" : "any", now_sec() - t_problem);
         }
         fflush(stdout);
     }
