@@ -1,6 +1,0 @@
-# One puzzle per line. Lines starting with '#' are ignored.
-20270101
-3587909523
-1234567890
-1111111111
-0000000000

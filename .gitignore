@@ -1,17 +1,9 @@
-# build artifacts
-build/
+/src/assets.hpp
+/src/solve67
+*.exe
 *.o
 *.obj
-*.res
-*.log
-
-# local editor / OS files
-.vscode/
-.idea/
+__pycache__/
+*.pyc
 .DS_Store
-Thumbs.db
-
-# Keep the prebuilt Windows binaries that ship with the repo,
-# but ignore any other executables produced locally.
-*.exe
-!prebuilt/*.exe
+/build/

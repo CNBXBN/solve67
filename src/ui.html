@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>67计算软件</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='13' fill='%239dff47'/%3E%3Ctext x='4' y='49' font-family='Arial' font-style='italic' font-weight='900' font-size='50'%3E67%3C/text%3E%3C/svg%3E">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--lime:#a3ff52;--edge:#303531;--dim:#9da9a2;--mono:'Cascadia Mono',Consolas,monospace}
+body{margin:0;background:radial-gradient(ellipse at 24% 36%,#16241377,transparent 48%),#090c0b;color:#f6faf6;font:15px/1.55 'Microsoft YaHei UI','PingFang SC','Noto Sans CJK SC',sans-serif;min-height:100vh}
+button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{background:none;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:9px;font-weight:600;white-space:nowrap;transition:.18s}button:active:not(:disabled){transform:translateY(1px)}button:disabled{opacity:.42;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--lime);outline-offset:4px}
+svg.i{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+header{height:78px;border-bottom:1px solid #ffffff12;background:#0b0e0de6}
+nav,main{width:min(1056px,91%);margin:auto}nav,.row,.actions,.brand,.audio,.between,.inline{display:flex;align-items:center}
+nav,.between{justify-content:space-between}nav{height:100%}.brand{gap:13px;font-weight:800;font-size:20px;letter-spacing:1px}
+.brand svg{width:41px;height:33px}.actions{gap:22px}.actions button{color:#c9d1cc;font-size:14px}.actions button:hover,.outline:hover:not(:disabled),#copy:hover:not(:disabled){color:var(--lime)}
+.audio{gap:14px}.audio input{width:78px;height:4px;accent-color:var(--lime);cursor:pointer}.bars{height:20px;display:flex;align-items:center;gap:3px}.bars i{background:var(--lime);width:3px;height:15px;border-radius:2px;animation:wave .75s infinite alternate}.bars i:nth-child(2){animation-delay:-.62s;height:20px}.bars i:nth-child(3){animation-delay:-.29s;height:17px}.bars i:nth-child(4){animation-delay:-.9s;height:11px}@keyframes wave{from{transform:scaleY(.25)}to{transform:scaleY(1)}}
+.off .bars i{animation:none;height:4px;background:#849087}.divider{height:18px;border-left:1px solid #343934}
+main{margin:clamp(24px,5.2vh,64px) auto 24px}.panel{overflow:hidden;border:1px solid var(--edge);border-radius:22px;background:#141816;box-shadow:0 20px 45px #0002}
+.top{display:grid;grid-template-columns:49% 51%;min-height:378px}
+.art{position:relative;isolation:isolate;background:radial-gradient(ellipse at 50% 52%,#59c21a 0%,#227511 30%,#10360e 54%,#071509 85%);overflow:hidden;display:grid;place-items:center}
+.art:after{content:'';position:absolute;inset:0;box-shadow:inset 0 0 60px #0007;pointer-events:none}
+.art canvas,.art .grid{position:absolute;inset:0;width:100%;height:100%}.grid{background:linear-gradient(#befca30e 1px,transparent 1px),linear-gradient(90deg,#befca30e 1px,transparent 1px);background-size:34px 34px;transform:skew(-11deg) scale(1.2)}
+#mark{z-index:2;width:72%;height:auto;overflow:visible;transform:rotate(-7deg) skew(-7deg);filter:drop-shadow(1px 12px 4px #00190299) drop-shadow(0 0 16px #9bff6338);will-change:transform}
+.arttext{position:absolute;top:24px;left:26px;color:#dcffd4dc;letter-spacing:3px;font:600 12px var(--mono);display:flex;align-items:center;gap:9px;z-index:3}.arttext:before{content:'';width:6px;height:6px;background:#b8ff73;box-shadow:0 0 9px #b8ff73}
+.artfoot{position:absolute;bottom:22px;font-size:13px;color:#deffd9;letter-spacing:3px;z-index:3;text-shadow:0 1px 4px #000;display:flex;align-items:center;gap:14px}.artfoot:before,.artfoot:after{content:'';width:29px;height:1px;background:#caffac77}
+form{padding:36px 40px 38px;display:flex;flex-direction:column;justify-content:center;gap:24px}label,.label{font-size:16px;font-weight:650}.hint{font-size:13px;color:var(--dim)}.hint b{font:14px var(--mono);color:#cbe1c6}
+.field,.select{background:#0b0f0d;border:1px solid #38413b;border-radius:11px;position:relative;margin-top:10px;display:flex;align-items:center;padding:0 16px;gap:12px}
+.field:focus-within,.select:focus-within{border-color:#92dc56;box-shadow:0 0 0 3px #a3ff5212}
+#digits{min-width:0;width:100%;height:62px;outline:0;background:none;border:none;padding:0;font:bold clamp(22px,2.5vw,30px) var(--mono);letter-spacing:1.2px;caret-color:var(--lime)}
+#digits::selection{background:#386c25;color:#fff}#digits::placeholder{font:17px 'Microsoft YaHei',sans-serif;color:#707d75}
+#clear{color:#859288;padding:6px;margin-right:-6px}#clear:hover{color:white}.select{height:53px}.select>.i:first-child{color:var(--lime);width:22px;height:22px}
+select{background:#101411;border:1px solid var(--edge);padding:8px;border-radius:8px}
+#device{position:absolute;inset:0;width:100%;height:100%;outline:none;border:0;appearance:none;background:transparent;padding:0 40px 0 51px;font-size:15px;text-overflow:ellipsis}
+option{background:#151a17;color:white}.select>.i:last-child{margin-left:auto;pointer-events:none;color:#a1aba4}
+.primary{background:var(--lime);color:#101907;font-size:18px;font-weight:800;border-radius:11px;height:58px;letter-spacing:1px;box-shadow:0 3px 18px #97ff4014}
+.primary:not(:disabled):hover{background:#baff76;box-shadow:0 0 28px #abff4722}.primary .i{fill:currentColor;stroke-width:1.5}
+.primary.busy{color:#ffd6b1;background:#472e1d}
+.result{margin-top:20px;padding:26px 32px 24px}.inline{gap:10px}.label{font-size:17px}.label .i,.green{color:var(--lime)}.time{font:15px var(--mono);color:#edf4ec}.time .i{width:17px}.time .hint{font-family:'Microsoft YaHei',sans-serif}
+#formula{font:600 clamp(21px,3.1vw,34px)/1.55 var(--mono);min-height:98px;display:flex;align-items:center;overflow-wrap:anywhere;white-space:normal;padding:14px 0}
+#formula.wait{font:15px/1.7 'Microsoft YaHei',sans-serif;color:var(--dim)}
+#formula.fail,#warn{color:#ffb498}#warn{font-size:13px;margin-top:5px}
+.bottom{border-top:1px solid #ffffff12;padding-top:19px;gap:14px}.bottom .actions{gap:18px}#copy{font-weight:500}.outline{height:40px;border:1px solid #485248;border-radius:9px;padding:0 16px;color:#e8efe8;background:#1e2520;font-size:14px}
+.outline .i,#copy .i{width:17px;height:17px}
+.status{font-size:13px;color:#a7b4aa;display:flex;align-items:center;gap:10px}.status:before{content:'';display:inline-block;flex:none;width:7px;height:7px;background:#79857c;border-radius:50%}.status.on:before{background:var(--lime);box-shadow:0 0 9px #b4ff5388}
+footer{padding:19px 3px;color:#88958c;font-size:13px;gap:10px}footer .i{width:16px;height:16px}.tag{font:12px var(--mono);color:#728176;letter-spacing:1px}
+dialog{padding:0;color:#f4f9f4;background:#131815;border:1px solid #424b43;border-radius:20px;width:min(775px,93vw);max-height:90vh;box-shadow:0 24px 90px #0009}
+dialog::backdrop{background:#030403ba;backdrop-filter:blur(6px)}.dhead{padding:20px 24px;border-bottom:1px solid var(--edge)}h2{font-size:20px;margin:0}.close{width:32px;height:32px;border-radius:8px;color:var(--dim)}.close:hover{background:#303630;color:white}
+.filter{padding:16px 24px;gap:10px;flex-wrap:wrap}.filter select{font-size:14px}.filter .inline{flex-wrap:wrap}
+#list{height:min(46vh,470px);overflow:auto;padding:0 22px;scrollbar-color:#505d52 transparent}
+.item{padding:14px 4px;border-bottom:1px solid #2b302c;gap:12px}.item .num{font:13px var(--mono);color:#718477}.item code{flex:1;font:17px/1.65 var(--mono);overflow-wrap:anywhere}.item button{color:var(--dim);padding:6px}.item button:hover{color:var(--lime)}
+.pager{padding:18px 24px;border-top:1px solid var(--edge);gap:6px;flex-wrap:wrap}.pager .outline{height:34px;padding:0 10px}.pager .hint{font-family:var(--mono)}
+#help{width:min(540px,92vw)}.helptext{padding:6px 26px 24px;line-height:1.85;color:#c3cec5}.helptext strong{color:white}.helptext code{color:var(--lime)}
+#toast{position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:#e7ffda;color:#15250b;font-weight:600;padding:10px 20px;border-radius:10px;z-index:100}
+[hidden]{display:none!important}
+@media(max-width:900px){.top{grid-template-columns:43% 57%}form{padding:30px 26px}#digits{font-size:24px}.result{padding:24px}.bottom{flex-wrap:wrap}.actions{gap:15px}.artfoot{letter-spacing:1px}}
+@media(max-width:730px){.top{display:block}.art{height:196px}#mark{width:210px}.arttext{top:14px;left:14px;font-size:9px}.artfoot{display:none}header{height:64px}.brand{font-size:17px;gap:7px}.brand svg{width:31px}.audio input,.hide-sm,.tag{display:none}main{margin:18px auto}.top{min-height:0}form{padding:21px;gap:17px}.field,.select{margin-top:7px}#digits{font-size:clamp(17px,5.2vw,24px);height:51px}.select{height:46px}.primary{height:50px}.hint,.hint b{font-size:12px}.result{padding:20px}.bottom{align-items:flex-start}.bottom .actions{width:100%;justify-content:space-between}.item code{font-size:14px}.item .num{display:none}#list{padding:0 12px}.pager,.filter{padding:14px}.actions button{font-size:13px}.label{font-size:15px}}
+@media(max-height:745px) and (min-width:731px){header{height:62px}main{margin:18px auto}.top{min-height:320px}form{padding-top:23px;padding-bottom:23px;gap:17px}.result{padding:19px 26px;margin-top:16px}#formula{min-height:76px}#mark{width:64%}.artfoot{bottom:15px}footer{padding:12px 2px}}
+@media(prefers-reduced-motion:no-preference){
+.art.searching{filter:hue-rotate(-100deg) saturate(1.25);transition:filter .35s}
+.art.solved{animation:win 3.3s ease-in-out forwards}
+@keyframes win{0%{filter:hue-rotate(-100deg)}18%,72%{filter:hue-rotate(-258deg) brightness(1.12)}100%{filter:hue-rotate(-360deg)}}
+}
+</style>
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+<symbol id="cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></symbol>
+<symbol id="gpu" viewBox="0 0 24 24"><rect x="3" y="5" width="19" height="13" rx="2"/><path d="M7 18v2h9v-2M3 3v17m3-11h3m-3 4h3"/><circle cx="15.5" cy="11.5" r="3.5"/></symbol>
+<symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+<symbol id="cp" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/></symbol>
+<symbol id="go" viewBox="0 0 24 24"><path d="M6 4.8Q6 3 8 4l12 7q2 1 0 2L8 20q-2 1-2-1Z"/></symbol>
+<symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+<symbol id="chev" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+<symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4v.1"/></symbol>
+<symbol id="question" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.4 9a2.7 2.7 0 1 1 4 2.4Q12 12 12 13.5m0 3v.1"/></symbol>
+<symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></symbol>
+</svg>
+<header><nav>
+<div class="brand"><svg viewBox="0 0 48 34" fill="#a3ff52"><path d="M1 30 15 4h10L11 30zm14 0L29 4h7L22 30zm11 0L40 4h7L33 30z"/></svg>67计算软件</div>
+<div class="actions">
+<div class="audio"><button id="music" class="off" title="开启或关闭循环音乐"><span class="bars"><i></i><i></i><i></i><i></i></span><span id="musicLabel">音乐</span></button><input id="vol" type="range" min="0" max="100" value="25" aria-label="音乐音量"></div>
+<span class="divider"></span><button id="rules" aria-label="计算规则"><svg class="i"><use href="#question"/></svg><span class="hide-sm">计算规则</span></button>
+</div></nav></header>
+<main>
+<section class="panel top">
+<div class="art"><div class="grid"></div><canvas id="fx"></canvas>
+<div class="arttext">TARGET</div>
+<svg viewBox="0 0 358 226" id="mark" role="img" aria-label="目标值 67">
+<defs><linearGradient id="ice" x2="0" y2="1"><stop stop-color="#fff"/><stop offset=".52" stop-color="#fcfff8"/><stop offset="1" stop-color="#ccffb8"/></linearGradient>
+<path fill-rule="evenodd" id="num" d="M168 72H106V61Q106 43 88 43Q68 43 68 68V99Q82 83 113 83Q169 83 169 145V158Q169 224 87 224Q5 224 5 151V79Q5 4 89 4Q168 4 168 65ZM68 143V162Q68 182 87 182Q106 182 106 162V143Q106 124 87 124Q68 124 68 143ZM184 7H352V54Q301 127 287 220H213Q227 137 282 58H184Z"/>
+</defs>
+<use href="#num" transform="translate(9 11)" fill="#092208" stroke="#061705" stroke-width="6"/>
+<use href="#num" transform="translate(8 8)" fill="#56b327"/><use href="#num" transform="translate(5 5)" fill="#95ef58"/><use href="#num" transform="translate(2 2)" fill="#ceffaf"/>
+<use href="#num" fill="url(#ice)" stroke="#fff" stroke-width="2"/>
+</svg><div class="artfoot">保持顺序 · 拼出 67</div>
+</div>
+<form novalidate id="form">
+<div><div class="between"><label for="digits">输入数字</label><span class="hint">上限 <b>1145141919810</b></span></div>
+<div class="field"><input type="text" inputmode="numeric" autocomplete="off" id="digits" value="3587909523" placeholder="请输入非负整数" spellcheck="false" aria-describedby="warn"><button type="button" id="clear" title="清空" aria-label="清空"><svg class="i"><use href="#x"/></svg></button></div><div id="warn" hidden></div></div>
+<div><div class="between"><label for="device">加速方式</label><span class="hint" id="devInfo">检测设备中…</span></div>
+<div class="select"><svg class="i"><use href="#cpu" id="chip"/></svg><select id="device" disabled><option value="-1">CPU 多线程</option></select><svg class="i"><use href="#chev"/></svg></div></div>
+<button type="submit" class="primary" id="start" disabled><svg class="i"><use href="#go" id="play"/></svg><span id="startText">开始计算</span></button>
+</form></section>
+<section class="panel result">
+<div class="between"><div class="label inline"><svg class="i"><use href="#terminal"/></svg>输出结果</div>
+<div class="time inline"><svg class="i"><use href="#clock"/></svg><span class="hint" id="timeLabel">用时</span><span id="time">—</span></div></div>
+<div id="formula" class="wait" aria-live="polite">点击「开始计算」或按 Enter 键，查找符号最少的解法。</div>
+<div class="bottom between"><div id="status" class="status">等待计算</div><div class="actions">
+<button id="copy" disabled><svg class="i"><use href="#cp"/></svg>复制结果</button>
+<button class="outline" id="others" disabled>查看其它解法<svg class="i"><use href="#arrow"/></svg></button>
+</div></div></section>
+<footer class="between"><div class="inline"><svg class="i"><use href="#info"/></svg><span id="foot">相邻数字可拼接，只允许使用 + − × ÷ 和括号。</span></div><span class="tag">SOLVE 67 &nbsp; / &nbsp; V1.1</span></footer>
+</main>
+<dialog id="help"><div class="between dhead"><h2>计算规则</h2><button class="close" aria-label="关闭"><svg class="i"><use href="#x"/></svg></button></div><div class="helptext">
+<p><strong>把数字按原顺序算成 67。</strong> 每位数字必须用且只用一次。可把相邻数字拼成十进制数，例如 09 表示 9。输入支持 1 至 13 位，包含前导零，数值不得超过 1145141919810。</p>
+<p>仅允许二元加、减、乘、除和括号，除数不能为零。可以出现分数。每个运算符计 1 个符号，每对括号计 2 个，拼接不计。</p>
+<p><strong>示例</strong><br><code>3 − 5 + 8 + 7 + 9 − (0 + 9 × 5 ÷ (2 − 3)) = 67</code></p>
+<p>先找符号最少的解，再搜索其它写法。相同的子式值只保留部分代表写法，解法数量是已收集条数。用时包含设备初始化，显卡首次使用可能需要编译。GPU 并行枚举无括号表达式，CPU 负责括号和精确验证。</p>
+<button id="example" class="outline">填入示例数字</button></div></dialog>
+<dialog id="solutions"><div class="between dhead"><h2>其它解法</h2><button class="close" aria-label="关闭"><svg class="i"><use href="#x"/></svg></button></div>
+<div class="between filter"><div class="inline"><select id="filter" aria-label="筛选符号数量"></select><span class="hint" id="count"></span></div><button class="outline" id="save">导出 TXT</button></div>
+<div id="list"></div><div class="between pager"><button id="deep" class="outline green">搜索更多</button><div class="inline"><button class="outline" id="prev">上一页</button><span class="hint" id="page"></span><button class="outline" id="next">下一页</button></div></div></dialog>
+<div id="toast" hidden></div>
+<audio loop preload="auto" id="track" src="data:audio/mpeg;base64,@@MUSIC@@"></audio>
+<script>
+@@SCRIPT@@
+</script>
+</html>
