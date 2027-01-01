@@ -45,6 +45,10 @@
 #define MAXN 12
 #define GPU_MAXN 10
 #define MAXTOK 19
+/* OpenCL drivers sometimes expose placeholder/duplicate devices that report a
+   single compute unit; launching kernels on those devices crashes inside the
+   driver.  Ignore them and fall back to CPU when nothing better exists. */
+#define GPU_MIN_COMPUTE_UNITS 2
 
 /* ------------------------------------------------------------------------- */
 /* timing                                                                     */
@@ -1034,11 +1038,14 @@ static int find_gpu_devices(GpuDev *devs, int maxdevs)
         for (cl_uint di = 0; di < nd && ndev < maxdevs; di++) {
             cl_ulong avail = 0;
             if (cl_get_u64(ids[di], CL_DEVICE_AVAILABLE, &avail) && avail == 0) continue;
+            cl_ulong cus = 0;
+            if (!cl_get_u64(ids[di], CL_DEVICE_MAX_COMPUTE_UNITS, &cus)) cus = 0;
+            if (cus < GPU_MIN_COMPUTE_UNITS) continue;
             GpuDev *g = &devs[ndev];
             g->platform = plats[pi];
             g->device = ids[di];
             cl_get_str(ids[di], CL_DEVICE_NAME, g->name, sizeof(g->name));
-            if (!cl_get_u64(ids[di], CL_DEVICE_MAX_COMPUTE_UNITS, &g->cus)) g->cus = 0;
+            g->cus = cus;
             if (!cl_get_u64(ids[di], CL_DEVICE_GLOBAL_MEM_SIZE, &g->gmem)) g->gmem = 0;
             ndev++;
         }
