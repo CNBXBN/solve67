@@ -1,0 +1,17 @@
+# build artifacts
+build/
+*.o
+*.obj
+*.res
+*.log
+
+# local editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Keep the prebuilt Windows binaries that ship with the repo,
+# but ignore any other executables produced locally.
+*.exe
+!prebuilt/*.exe
