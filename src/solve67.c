@@ -49,9 +49,22 @@
    single compute unit; launching kernels on those devices crashes inside the
    driver.  Ignore them and fall back to CPU when nothing better exists. */
 #define GPU_MIN_COMPUTE_UNITS 2
-/* After the fast zero-parenthesis search fails, use the exact CPU cost DP
-   before OpenCL for short inputs where the DP is still tiny. */
+/* Inputs up to this length stay on the CPU fast path; 9-10 digit optimize
+   mode fuses the CPU cost DP with the GPU flat scan. */
 #define CPU_OPT_DP_FIRST_MAXN 8
+
+/* Cooperative cancellation flags for fused CPU+GPU searches. */
+static volatile int g_cpu_abort = 0;
+static volatile int g_gpu_abort = 0;
+
+static void set_abort_flag(volatile int *f, int v)
+{
+#ifdef _WIN32
+    InterlockedExchange((volatile LONG *)f, v);
+#else
+    *f = v;
+#endif
+}
 
 /* ------------------------------------------------------------------------- */
 /* timing                                                                     */
@@ -795,7 +808,7 @@ static void cmap_add(CMap *m, const Frac *v, uint8_t mask, uint8_t prec, uint16_
     s->count++;
 }
 
-static void dp_build_cost(const int *dig, int n, int track, int concat, uint64_t *combos_out)
+static int dp_build_cost(const int *dig, int n, int track, int concat, uint64_t *combos_out)
 {
     uint64_t combos = 0;
     g_track = track;
@@ -824,6 +837,10 @@ static void dp_build_cost(const int *dig, int n, int track, int concat, uint64_t
                         if (sb->den == 0) continue;
                         Frac fb = { sb->num, sb->den };
                         combos++;
+                        if ((combos & 1023u) == 0u && g_cpu_abort) {
+                            if (combos_out) *combos_out = combos;
+                            return 0;
+                        }
                         for (int op = 0; op < 4; op++) {
                             Frac r; int ok = 0;
                             switch (op) {
@@ -875,6 +892,7 @@ static void dp_build_cost(const int *dig, int n, int track, int concat, uint64_t
         }
     }
     if (combos_out) *combos_out = combos;
+    return 1;
 }
 
 static int reconstruct_cost(int i, int j, Frac val, uint8_t mask, uint8_t prec,
@@ -926,6 +944,7 @@ static int try_cost_pair(int i, int j, int k, Frac fa, Frac fb, int op,
 static int reconstruct_cost(int i, int j, Frac val, uint8_t mask, uint8_t prec,
                             uint16_t cost, char *out, size_t outsz)
 {
+    if (g_cpu_abort) return 0;
     if ((g_concat || i == j) && mask == 0 && prec == 3 && cost == 0) {
         int64_t cv = chunk_value_int(g_dig, i, j);
         if (val.d == 1 && val.n == cv) {
@@ -939,6 +958,7 @@ static int reconstruct_cost(int i, int j, Frac val, uint8_t mask, uint8_t prec,
     if (i == j) return 0;
 
     for (int k = i; k < j; k++) {
+        if (g_cpu_abort) return 0;
         CMap *A = &CDP[i][k], *B = &CDP[k + 1][j];
         for (int op = 0; op < 4; op++) {
             uint8_t pp = (op < 2) ? 1u : 2u;
@@ -1337,6 +1357,80 @@ static const char *CL_KERNEL_SRC =
 "                }\n"
 "            }\n"
 "        }\n"
+"    }\n"
+"}\n";
+
+/* A dedicated kernel for no-parenthesis expressions.  Each work item is one
+   split mask plus one operator sequence; the four-prime filter matches the
+   CPU flat search so a hit only needs exact rational verification on the CPU. */
+static const char *CL_FLAT_SRC =
+"typedef unsigned char uchar;\n"
+"typedef unsigned int uint;\n"
+"typedef unsigned long ulong;\n"
+"#define FP1 65521u\n"
+"#define FP2 65519u\n"
+"#define FP3 65497u\n"
+"#define FP4 65479u\n"
+"static uint flat_eval_prime(__global const uchar *d, uint n, uint mask,\n"
+"                            uint code, int target, uint P) {\n"
+"    uint a=0u,b=1u,p=0u,q=1u,x=(uint)d[0],op=0u;\n"
+"    int tg = target % (int)P;\n"
+"    uint tmod = (uint)(tg < 0 ? tg + (int)P : tg);\n"
+"    for (uint i=1u; i<=n; ++i) {\n"
+"        if (i < n && !(mask & (1u << (i-1u)))) {\n"
+"            x = (uint)(((ulong)x*10ul + (ulong)d[i]) % (ulong)P);\n"
+"            continue;\n"
+"        }\n"
+"        x = x % P;\n"
+"        if (op < 2u) {\n"
+"            a = (uint)(((ulong)a*q + (ulong)p*b) % (ulong)P);\n"
+"            b = (uint)(((ulong)b*q) % (ulong)P);\n"
+"            p = op ? (x ? P - x : 0u) : x;\n"
+"            q = 1u;\n"
+"        } else if (op == 2u) {\n"
+"            p = (uint)(((ulong)p*x) % (ulong)P);\n"
+"        } else {\n"
+"            if (x == 0u) return 2u;\n"
+"            q = (uint)(((ulong)q*x) % (ulong)P);\n"
+"        }\n"
+"        if (b == 0u || q == 0u) return 2u;\n"
+"        if (i == n) break;\n"
+"        x = (uint)d[i];\n"
+"        op = code & 3u;\n"
+"        code >>= 2;\n"
+"    }\n"
+"    if (b == 0u || q == 0u) return 2u;\n"
+"    uint lhs = (uint)(((ulong)a*q + (ulong)p*b) % (ulong)P);\n"
+"    uint den = (uint)(((ulong)b*q) % (ulong)P);\n"
+"    if (den == 0u) return 2u;\n"
+"    uint rhs = (uint)(((ulong)tmod*den) % (ulong)P);\n"
+"    return lhs == rhs ? 1u : 0u;\n"
+"}\n"
+"__kernel void solve67_flat(__global const uchar *d,\n"
+"                           __global const uint *masks,\n"
+"                           uint n, uint k, uint shift, uint require_all,\n"
+"                           int target, uint base,\n"
+"                           __global uint *count, __global uint *hits) {\n"
+"    uint ix = base + (uint)get_global_id(0);\n"
+"    uint mask = masks[ix >> shift];\n"
+"    uint code = ix;\n"
+"    if (require_all) {\n"
+"        uint x = code, mk = 0u;\n"
+"        for (uint i = 0u; i < k; ++i) { mk |= 1u << (x & 3u); x >>= 2; }\n"
+"        if (mk != 15u) return;\n"
+"    }\n"
+"    uint any = 0u, s;\n"
+"    s = flat_eval_prime(d, n, mask, code, target, FP1);\n"
+"    if (s == 0u) return; if (s == 1u) any = 1u;\n"
+"    s = flat_eval_prime(d, n, mask, code, target, FP2);\n"
+"    if (s == 0u) return; if (s == 1u) any = 1u;\n"
+"    s = flat_eval_prime(d, n, mask, code, target, FP3);\n"
+"    if (s == 0u) return; if (s == 1u) any = 1u;\n"
+"    s = flat_eval_prime(d, n, mask, code, target, FP4);\n"
+"    if (s == 0u) return; if (s == 1u) any = 1u;\n"
+"    if (any) {\n"
+"        uint pos = atomic_inc(count);\n"
+"        if (pos < 65536u) hits[pos] = ix;\n"
 "    }\n"
 "}\n";
 
@@ -1874,8 +1968,9 @@ static void flat_run_layer(FlatCtx *c, uint64_t total)
     flat_scan_range(c, 0, total);
 }
 
-static int solve_cpu_flat(const Problem *p, int64_t target, int track, int concat,
-                          char *expr, size_t exprsz, int verbose, double *time_out)
+static int solve_cpu_flat_range(const Problem *p, int64_t target, int track, int concat,
+                                int k_lo, int k_hi, char *expr, size_t exprsz,
+                                int verbose, double *time_out)
 {
     double t0 = now_sec();
     FlatCtx c;
@@ -1902,8 +1997,10 @@ static int solve_cpu_flat(const Problem *p, int64_t target, int track, int conca
     }
 
     int ngaps = p->n - 1;
+    if (k_lo < 0) k_lo = 0;
+    if (k_hi > ngaps) k_hi = ngaps;
     uint32_t allparts = 1u << ngaps;
-    for (int k = 0; k <= ngaps; k++) {
+    for (int k = k_lo; k <= k_hi; k++) {
         if (!concat && k != ngaps) continue;
         if (track && k < 4) continue;
         int np = 0;
@@ -1926,8 +2023,16 @@ static int solve_cpu_flat(const Problem *p, int64_t target, int track, int conca
     double dt = now_sec() - t0;
     if (time_out) *time_out = dt;
     if (verbose)
-        fprintf(stderr, "[cpu-flat] no zero-parenthesis solution (%.3fs)\n", dt);
+        fprintf(stderr, "[cpu-flat] no zero-parenthesis solution in operators %d..%d (%.3fs)\n",
+                k_lo, k_hi, dt);
     return 0;
+}
+
+static int solve_cpu_flat(const Problem *p, int64_t target, int track, int concat,
+                          char *expr, size_t exprsz, int verbose, double *time_out)
+{
+    return solve_cpu_flat_range(p, target, track, concat, 0, p->n - 1,
+                                expr, exprsz, verbose, time_out);
 }
 
 /* Bounded value-only DP.  Returns:
@@ -1996,9 +2101,15 @@ static int solve_cpu(const Problem *p, int64_t target, int track, int concat,
     char full[512];
 
     if (optimize) {
-        dp_build_cost(p->digits, p->n, track, concat, &combos);
+        int built = dp_build_cost(p->digits, p->n, track, concat, &combos);
         if (time_out) *time_out = now_sec() - t0;
         if (combos_out) *combos_out = combos;
+        if (!built) {
+            for (int i = 0; i < MAXN; i++)
+                for (int j = 0; j < MAXN; j++) cmap_free(&CDP[i][j]);
+            if (verbose) fprintf(stderr, "[cpu] aborted by fused GPU result\n");
+            return 0;
+        }
 
         CSlot *s = cmap_find(&CDP[0][p->n - 1], &tgt);
         uint16_t bestcost = 0xFFFFu;
@@ -2044,8 +2155,8 @@ static int solve_cpu(const Problem *p, int64_t target, int track, int concat,
                         (unsigned)(bestcost >> 5), (unsigned)(bestcost & 31u));
             fprintf(stderr, "\n");
         }
-        for (int i = 0; i < p->n; i++)
-            for (int j = 0; j < p->n; j++) cmap_free(&CDP[i][j]);
+        for (int i = 0; i < MAXN; i++)
+            for (int j = 0; j < MAXN; j++) cmap_free(&CDP[i][j]);
         return found;
     }
 
@@ -2081,8 +2192,8 @@ static int solve_cpu(const Problem *p, int64_t target, int track, int concat,
         fprintf(stderr, "[cpu] n=%d nodes(pair-combines)=%llu map_slots=%zu map_values=%zu dp_time=%.3fs\n",
                 p->n, (unsigned long long)combos, total_slots, total_used, *time_out);
     }
-    for (int i = 0; i < p->n; i++)
-        for (int j = 0; j < p->n; j++) map_free(&DP[i][j]);
+    for (int i = 0; i < MAXN; i++)
+        for (int j = 0; j < MAXN; j++) map_free(&DP[i][j]);
     return found;
 }
 
@@ -2334,6 +2445,421 @@ static int solve_gpu(const Problem *p, int64_t target, int require_all, int conc
     return found;
 }
 
+/* ------------------------------------------------------------------------- */
+/* GPU flat scanner: no-parenthesis expressions, one operator-count layer at  */
+/* a time.  CPU handles exact verification and all bracket cases.             */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    cl_context ctx;
+    cl_command_queue queue;
+    cl_program prog;
+    cl_kernel kern;
+    cl_mem d_buf, m_buf, cnt_buf, hits_buf;
+    GpuDev dev;
+} FlatGpu;
+
+static void flat_gpu_free(FlatGpu *g)
+{
+    if (g->d_buf) p_clReleaseMemObject(g->d_buf);
+    if (g->m_buf) p_clReleaseMemObject(g->m_buf);
+    if (g->cnt_buf) p_clReleaseMemObject(g->cnt_buf);
+    if (g->hits_buf) p_clReleaseMemObject(g->hits_buf);
+    if (g->kern) p_clReleaseKernel(g->kern);
+    if (g->prog) p_clReleaseProgram(g->prog);
+    if (g->queue) p_clReleaseCommandQueue(g->queue);
+    if (g->ctx) p_clReleaseContext(g->ctx);
+    memset(g, 0, sizeof(*g));
+}
+
+static int flat_gpu_init(FlatGpu *g, const GpuDev *dev, int verbose)
+{
+    memset(g, 0, sizeof(*g));
+    g->dev = *dev;
+    cl_int err = 0;
+    cl_device_id devid = dev->device;
+    g->ctx = p_clCreateContext(NULL, 1, &devid, NULL, NULL, &err);
+    if (!g->ctx || err != CL_SUCCESS) {
+        if (verbose) fprintf(stderr, "[gpu-flat] create context failed (%d)\n", (int)err);
+        goto fail;
+    }
+    g->queue = p_clCreateCommandQueue(g->ctx, devid, 0, &err);
+    if (!g->queue || err != CL_SUCCESS) {
+        if (verbose) fprintf(stderr, "[gpu-flat] create queue failed (%d)\n", (int)err);
+        goto fail;
+    }
+    const char *src = CL_FLAT_SRC;
+    size_t srclen = strlen(src);
+    g->prog = p_clCreateProgramWithSource(g->ctx, 1, &src, &srclen, &err);
+    if (!g->prog || err != CL_SUCCESS) {
+        if (verbose) fprintf(stderr, "[gpu-flat] create program failed (%d)\n", (int)err);
+        goto fail;
+    }
+    err = p_clBuildProgram(g->prog, 1, &devid, "-cl-fast-relaxed-math", NULL, NULL);
+    if (err != CL_SUCCESS) {
+        if (verbose) {
+            char log[8192]; size_t got = 0; log[0] = 0;
+            p_clGetProgramBuildInfo(g->prog, devid, CL_PROGRAM_BUILD_LOG, sizeof(log), log, &got);
+            fprintf(stderr, "[gpu-flat] build failed (%d):\n%s\n", (int)err, log);
+        }
+        goto fail;
+    }
+    g->kern = p_clCreateKernel(g->prog, "solve67_flat", &err);
+    if (!g->kern || err != CL_SUCCESS) {
+        if (verbose) fprintf(stderr, "[gpu-flat] create kernel failed (%d)\n", (int)err);
+        goto fail;
+    }
+    g->d_buf = p_clCreateBuffer(g->ctx, CL_MEM_READ_ONLY, 16, NULL, &err);
+    if (!g->d_buf || err != CL_SUCCESS) goto fail;
+    g->m_buf = p_clCreateBuffer(g->ctx, CL_MEM_READ_ONLY, 2048u * 4u, NULL, &err);
+    if (!g->m_buf || err != CL_SUCCESS) goto fail;
+    g->cnt_buf = p_clCreateBuffer(g->ctx, CL_MEM_READ_WRITE, 4, NULL, &err);
+    if (!g->cnt_buf || err != CL_SUCCESS) goto fail;
+    g->hits_buf = p_clCreateBuffer(g->ctx, CL_MEM_READ_WRITE, 65536u * 4u, NULL, &err);
+    if (!g->hits_buf || err != CL_SUCCESS) goto fail;
+    return 1;
+fail:
+    flat_gpu_free(g);
+    return 0;
+}
+
+static int flat_gpu_hit_expr(const Problem *p, int64_t target, int track, int k,
+                             uint32_t mask, uint32_t code,
+                             char *out, size_t outsz)
+{
+    int n = p->n;
+    uint32_t used = 0, x = code;
+    for (int i = 0; i < k; i++) { used |= 1u << (x & 3u); x >>= 2; }
+    if (track && used != 15u) return 0;
+
+    int64_t cval[MAXN];
+    int ci = 0, start = 0;
+    for (int g = 0; g < n; g++) {
+        if (g == n - 1 || ((mask >> g) & 1u)) {
+            int64_t v = 0;
+            for (int d = start; d <= g; d++) v = v * 10 + p->digits[d];
+            cval[ci++] = v;
+            start = g + 1;
+        }
+    }
+    Frac tgt = frac_from_int(target);
+    if (!flat_exact_ok(cval, k, code, &tgt)) return 0;
+
+    char buf[64];
+    int pos = 0;
+    x = code;
+    for (int g = 0; g < n; g++) {
+        buf[pos++] = (char)('0' + p->digits[g]);
+        if (g < n - 1 && ((mask >> g) & 1u)) {
+            int op = (int)(x & 3u); x >>= 2;
+            buf[pos++] = "+-*/"[op];
+        }
+    }
+    buf[pos] = 0;
+    if ((size_t)pos >= outsz) return 0;
+    strcpy(out, buf);
+    return 1;
+}
+
+static int solve_gpu_flat(const Problem *p, int64_t target, int track, int concat,
+                          int device_index, int k_start, int verbose,
+                          char *expr, size_t exprsz,
+                          double *time_out, uint32_t *scanned_out)
+{
+    double t0 = now_sec();
+    if (time_out) *time_out = 0.0;
+    if (scanned_out) *scanned_out = 0;
+    if (g_gpu_abort) return -1;
+    if (target < INT32_MIN || target > INT32_MAX) return 0;
+    if (!cl_load()) {
+        if (verbose) fprintf(stderr, "[gpu-flat] OpenCL runtime not available\n");
+        return 0;
+    }
+    GpuDev devs[16];
+    int nd = find_gpu_devices(devs, 16);
+    if (nd <= 0) {
+        if (verbose) fprintf(stderr, "[gpu-flat] no usable OpenCL GPU\n");
+        return 0;
+    }
+    int idx = device_index;
+    if (idx < 0) {
+        idx = 0;
+        for (int i = 1; i < nd; i++) if (devs[i].cus > devs[idx].cus) idx = i;
+    }
+    if (idx >= nd) idx = nd - 1;
+
+    FlatGpu g;
+    if (!flat_gpu_init(&g, &devs[idx], verbose)) return 0;
+    if (verbose) fprintf(stderr, "[gpu-flat] device %d: %s\n", idx, devs[idx].name);
+
+    int found = 0, aborted = 0;
+    uint32_t scanned = 0;
+    uint32_t *hits = NULL;
+    int n = p->n, ngaps = n - 1;
+    if (k_start < 0) k_start = 0;
+    uint8_t d[16];
+    for (int i = 0; i < n; i++) d[i] = (uint8_t)p->digits[i];
+    cl_int err = p_clEnqueueWriteBuffer(g.queue, g.d_buf, CL_TRUE, 0, (size_t)n, d, 0, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        if (verbose) fprintf(stderr, "[gpu-flat] upload digits failed (%d)\n", (int)err);
+        goto done;
+    }
+
+    uint32_t masks[2048];
+    uint32_t allparts = 1u << ngaps;
+    for (int k = k_start; k <= ngaps && !found && !g_gpu_abort; k++) {
+        if (!concat && k != ngaps) continue;
+        if (track && k < 4) continue;
+        int np = 0;
+        for (uint32_t m = 0; m < allparts; m++)
+            if (__builtin_popcount(m) == (unsigned)k) masks[np++] = m;
+        if (np == 0) continue;
+        err = p_clEnqueueWriteBuffer(g.queue, g.m_buf, CL_TRUE, 0,
+                                     (size_t)np * 4u, masks, 0, NULL, NULL);
+        if (err != CL_SUCCESS) break;
+        uint32_t shift = (uint32_t)(2 * k);
+        uint32_t total = (uint32_t)np << shift;
+        for (uint32_t base = 0; base < total && !found && !g_gpu_abort; base += 1048576u) {
+            if (g_gpu_abort) { aborted = 1; break; }
+            uint32_t sz = total - base;
+            if (sz > 1048576u) sz = 1048576u;
+            uint32_t zero = 0;
+            err = p_clEnqueueWriteBuffer(g.queue, g.cnt_buf, CL_TRUE, 0, 4, &zero, 0, NULL, NULL);
+            if (err != CL_SUCCESS) break;
+
+            cl_uint arg_n = (cl_uint)n, arg_k = (cl_uint)k, arg_shift = (cl_uint)shift;
+            cl_uint arg_req = (cl_uint)(track ? 1 : 0), arg_base = (cl_uint)base;
+            cl_int arg_target = (cl_int)target;
+            err = p_clSetKernelArg(g.kern, 0, sizeof(cl_mem), &g.d_buf);
+            err |= p_clSetKernelArg(g.kern, 1, sizeof(cl_mem), &g.m_buf);
+            err |= p_clSetKernelArg(g.kern, 2, sizeof(cl_uint), &arg_n);
+            err |= p_clSetKernelArg(g.kern, 3, sizeof(cl_uint), &arg_k);
+            err |= p_clSetKernelArg(g.kern, 4, sizeof(cl_uint), &arg_shift);
+            err |= p_clSetKernelArg(g.kern, 5, sizeof(cl_uint), &arg_req);
+            err |= p_clSetKernelArg(g.kern, 6, sizeof(cl_int), &arg_target);
+            err |= p_clSetKernelArg(g.kern, 7, sizeof(cl_uint), &arg_base);
+            err |= p_clSetKernelArg(g.kern, 8, sizeof(cl_mem), &g.cnt_buf);
+            err |= p_clSetKernelArg(g.kern, 9, sizeof(cl_mem), &g.hits_buf);
+            if (err != CL_SUCCESS) break;
+
+            size_t gsz = (size_t)sz;
+            err = p_clEnqueueNDRangeKernel(g.queue, g.kern, 1, NULL, &gsz, NULL,
+                                           0, NULL, NULL);
+            if (err != CL_SUCCESS) {
+                if (verbose) fprintf(stderr, "[gpu-flat] launch failed (%d)\n", (int)err);
+                break;
+            }
+            uint32_t cnt = 0;
+            err = p_clEnqueueReadBuffer(g.queue, g.cnt_buf, CL_TRUE, 0, 4, &cnt, 0, NULL, NULL);
+            if (err != CL_SUCCESS) break;
+            scanned += sz;
+            if (cnt) {
+                uint32_t take = cnt < 65536u ? cnt : 65536u;
+                if (!hits) hits = (uint32_t *)malloc(65536u * 4u);
+                if (hits) {
+                    err = p_clEnqueueReadBuffer(g.queue, g.hits_buf, CL_TRUE, 0,
+                                                (size_t)take * 4u, hits, 0, NULL, NULL);
+                    if (err != CL_SUCCESS) break;
+                    for (uint32_t h = 0; h < take && !found; h++) {
+                        uint32_t ix = hits[h];
+                        uint32_t opmask = shift ? ((1u << shift) - 1u) : 0u;
+                        uint32_t code = ix & opmask;
+                        uint32_t pi = ix >> shift;
+                        if (pi >= (uint32_t)np) continue;
+                        if (flat_gpu_hit_expr(p, target, track, k, masks[pi], code,
+                                              expr, exprsz)) {
+                            found = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+done:
+    free(hits);
+    if (g_gpu_abort) aborted = 1;
+    if (time_out) *time_out = now_sec() - t0;
+    if (scanned_out) *scanned_out = scanned;
+    flat_gpu_free(&g);
+    if (verbose)
+        fprintf(stderr, "[gpu-flat] %s scanned=%u elapsed=%.3fs\n",
+                found ? "found" : (aborted ? "aborted" : "exhausted"),
+                scanned, time_out ? *time_out : 0.0);
+    cl_unload();
+    return found ? 1 : (aborted ? -1 : 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Fused optimize mode: CPU + GPU share the no-parenthesis search, while the  */
+/* exact CPU cost DP handles parenthesis cases.                               */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    int ok;
+    int via_flat;
+    int via_gpu;
+    int via_gpu_flat;
+    int via_impossible;
+    int fusion;
+    char expr[512];
+    double time_sec;
+    uint32_t scanned;
+} OptResult;
+
+#ifdef _WIN32
+typedef struct {
+    const Problem *p;
+    int64_t target;
+    int track, concat, device, verbose;
+    char cpu_expr[512];
+    int cpu_ok;
+    char gpu_expr[512];
+    int gpu_ok;
+    uint32_t gpu_scanned;
+    volatile LONG winner;   /* 0 none, 1 CPU, 2 GPU */
+} FusionState;
+
+static DWORD WINAPI fusion_gpu_thread(LPVOID param)
+{
+    FusionState *st = (FusionState *)param;
+    double dt = 0.0;
+    uint32_t scanned = 0;
+    int got = solve_gpu_flat(st->p, st->target, st->track, st->concat, st->device,
+                             0, st->verbose, st->gpu_expr, sizeof(st->gpu_expr),
+                             &dt, &scanned);
+    st->gpu_scanned = scanned;
+    if (got == 1) {
+        st->gpu_ok = 1;
+        if (InterlockedCompareExchange(&st->winner, 2, 0) == 0) {
+            set_abort_flag(&g_cpu_abort, 1);
+        }
+    }
+    return 0;
+}
+#endif
+
+static void solve_optimize(const Problem *p, int64_t target, int track, int concat,
+                           int use_gpu, int gpu_device, int verbose, OptResult *r)
+{
+    memset(r, 0, sizeof(*r));
+    set_abort_flag(&g_cpu_abort, 0);
+    set_abort_flag(&g_gpu_abort, 0);
+    double t0 = now_sec();
+    int n = p->n;
+    int target32 = (target >= INT32_MIN && target <= INT32_MAX);
+    int fusion_candidate = (use_gpu && n > CPU_OPT_DP_FIRST_MAXN &&
+                            n <= GPU_MAXN && target32);
+
+    if (!fusion_candidate) {
+        double t_flat = 0.0;
+        if (solve_cpu_flat(p, target, track, concat,
+                           r->expr, sizeof(r->expr), verbose, &t_flat)) {
+            r->ok = 1;
+            r->via_flat = 1;
+            r->time_sec = now_sec() - t0;
+            return;
+        }
+        int value_state = 0;
+        if (n >= 8) value_state = value_probe(p, target, 650000);
+        if (value_state == 1) {
+            r->via_impossible = 1;
+            r->time_sec = now_sec() - t0;
+            return;
+        }
+        double dt = 0.0;
+        if (solve_cpu(p, target, track, concat, 1, r->expr, sizeof(r->expr),
+                      verbose, &dt, NULL))
+            r->ok = 1;
+        r->time_sec = now_sec() - t0;
+        return;
+    }
+
+    int zeros = 0;
+    for (int i = 0; i < n; i++) if (p->digits[i] == 0) zeros++;
+    if (zeros >= 4) {
+        int value_state = value_probe(p, target, 650000);
+        if (value_state == 1) {
+            r->via_impossible = 1;
+            r->time_sec = now_sec() - t0;
+            return;
+        }
+        if (value_state == 2) {
+            double t_flat = 0.0;
+            if (solve_cpu_flat(p, target, track, concat, r->expr, sizeof(r->expr),
+                               verbose, &t_flat)) {
+                r->ok = 1;
+                r->via_flat = 1;
+                r->time_sec = now_sec() - t0;
+                return;
+            }
+            double dt = 0.0;
+            if (solve_cpu(p, target, track, concat, 1, r->expr, sizeof(r->expr),
+                          verbose, &dt, NULL))
+                r->ok = 1;
+            r->time_sec = now_sec() - t0;
+            return;
+        }
+    }
+
+    /* GPU enumerates no-parenthesis expressions while the exact CPU cost DP
+       searches all parenthesis forms; whichever proves the optimum first wins. */
+    set_abort_flag(&g_cpu_abort, 0);
+    set_abort_flag(&g_gpu_abort, 0);
+#ifdef _WIN32
+    FusionState st;
+    memset(&st, 0, sizeof(st));
+    st.p = p;
+    st.target = target;
+    st.track = track;
+    st.concat = concat;
+    st.device = gpu_device;
+    st.verbose = verbose;
+    HANDLE th = CreateThread(NULL, 0, fusion_gpu_thread, &st, 0, NULL);
+    if (th) {
+        double dt = 0.0;
+        int okcpu = solve_cpu(p, target, track, concat, 1, st.cpu_expr,
+                              sizeof(st.cpu_expr), verbose, &dt, NULL);
+        st.cpu_ok = okcpu;
+        if (InterlockedCompareExchange(&st.winner, 1, 0) == 0)
+            set_abort_flag(&g_gpu_abort, 1);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        r->fusion = 1;
+        if (st.winner == 2) {
+            r->ok = st.gpu_ok;
+            snprintf(r->expr, sizeof(r->expr), "%s", st.gpu_expr);
+            r->via_gpu = 1;
+            r->via_gpu_flat = 1;
+            r->scanned = st.gpu_scanned;
+        } else {
+            r->ok = st.cpu_ok;
+            snprintf(r->expr, sizeof(r->expr), "%s", st.cpu_expr);
+        }
+        r->time_sec = now_sec() - t0;
+        return;
+    }
+#endif
+    {
+        double dt = 0.0;
+        uint32_t scanned = 0;
+        int got = solve_gpu_flat(p, target, track, concat, gpu_device, 0,
+                                 verbose, r->expr, sizeof(r->expr), &dt, &scanned);
+        if (got == 1) {
+            r->ok = 1;
+            r->via_gpu = 1;
+            r->via_gpu_flat = 1;
+            r->fusion = 1;
+            r->scanned = scanned;
+            r->time_sec = now_sec() - t0;
+            return;
+        }
+        double dt2 = 0.0;
+        if (solve_cpu(p, target, track, concat, 1, r->expr, sizeof(r->expr),
+                      verbose, &dt2, NULL))
+            r->ok = 1;
+        r->fusion = 1;
+        r->time_sec = now_sec() - t0;
+    }
+}
+
 #ifndef SOLVE67_LIBRARY
 /* ------------------------------------------------------------------------- */
 /* CLI                                                                        */
@@ -2484,70 +3010,52 @@ int main(int argc, char **argv)
         int ok = 0;
         int via_gpu = 0;
         int via_flat = 0;
+        int via_gpu_flat = 0;
         double tg = 0.0, tc = 0.0;
         uint32_t scanned = 0;
         uint64_t combos = 0;
         double t_problem = now_sec();
 
         if (optimize) {
-            double t0 = now_sec();
-            if (solve_cpu_flat(p, target, track, concat, expr, sizeof(expr), verbose, &tc)) {
-                ok = 1;
-                via_flat = 1;
-                tc = now_sec() - t0;
-            } else {
-                tc = now_sec() - t0;
+            OptResult r;
+            solve_optimize(p, target, track, concat, use_gpu, gpu_device, verbose, &r);
+            ok = r.ok;
+            via_flat = r.via_flat;
+            via_gpu = r.via_gpu;
+            via_gpu_flat = r.via_gpu_flat;
+            scanned = r.scanned;
+            if (r.expr[0]) snprintf(expr, sizeof(expr), "%s", r.expr);
+        } else {
+            if (use_gpu && p->n <= GPU_MAXN) {
+                double t0 = now_sec();
+                if (solve_gpu(p, target, track, concat, 0, gpu_device, chunk, gpu_max, verbose,
+                              expr, sizeof(expr), &tg, &scanned)) {
+                    ok = 1; via_gpu = 1;
+                    tg = now_sec() - t0;
+                } else {
+                    if (verbose) fprintf(stderr, "[gpu] no solution found by GPU scan; running exact CPU DP fallback\n");
+                }
             }
-        }
-
-        int proved_impossible = 0;
-        int value_state = 0;
-        if (optimize && !ok && p->n >= 8) {
-            double t0 = now_sec();
-            value_state = value_probe(p, target, 650000);
-            tc = now_sec() - t0;
-            if (value_state == 1) proved_impossible = 1;
-            if (verbose)
-                fprintf(stderr, "[cpu-value] %s (%.3fs)\n",
-                        value_state == 1 ? "proved impossible" :
-                        value_state == 2 ? "target reachable within budget" :
-                        "value-DP budget exceeded", tc);
-        }
-
-        int cpu_early = (optimize && (p->n <= CPU_OPT_DP_FIRST_MAXN || value_state == 2));
-        if (!ok && !proved_impossible && cpu_early) {
-            double t0 = now_sec();
-            ok = solve_cpu(p, target, track, concat, optimize, expr, sizeof(expr), verbose, &tc, &combos);
-            tc = now_sec() - t0;
-        }
-
-        if (!ok && !proved_impossible && !cpu_early && use_gpu && p->n <= GPU_MAXN) {
-            double t0 = now_sec();
-            if (solve_gpu(p, target, track, concat, optimize, gpu_device, chunk, gpu_max, verbose,
-                          expr, sizeof(expr), &tg, &scanned)) {
-                ok = 1; via_gpu = 1;
-                tg = now_sec() - t0;
-            } else {
-                if (verbose) fprintf(stderr, "[gpu] no solution found by GPU scan; running exact CPU DP fallback\n");
+            if (!ok) {
+                ok = solve_cpu(p, target, track, concat, 0, expr, sizeof(expr), verbose, &tc, &combos);
             }
-        }
-        if (!ok && !proved_impossible && !cpu_early) {
-            ok = solve_cpu(p, target, track, concat, optimize, expr, sizeof(expr), verbose, &tc, &combos);
         }
 
         if (ok) {
             solved++;
             int pp = 0, oc = 0;
             expr_symbol_stats(expr, &pp, &oc);
-            printf("%s = %lld    ; digits=%s ops=%s parens=%d operators=%d source=%s time=%.3fs\n",
+            printf("%s = %lld    ; digits=%s ops=%s parens=%d operators=%d source=%s time=%.3fms\n",
                    expr, (long long)target, p->label,
                    track ? "all-four" : "any", pp, oc,
-                   via_flat ? "cpu-flat" : (via_gpu ? "gpu" : "cpu-dp"),
-                   now_sec() - t_problem);
+                   via_flat ? "cpu-flat" :
+                   (via_gpu_flat ? "gpu-flat" : (via_gpu ? "gpu" : "cpu-dp")),
+                   (now_sec() - t_problem) * 1000.0);
         } else {
             failed++;
-            printf("NO SOLUTION   ; digits=%s target=%lld ops=%s time=%.3fs\n",
-                   p->label, (long long)target, track ? "all-four" : "any", now_sec() - t_problem);
+            printf("NO SOLUTION   ; digits=%s target=%lld ops=%s time=%.3fms\n",
+                   p->label, (long long)target, track ? "all-four" : "any",
+                   (now_sec() - t_problem) * 1000.0);
         }
         fflush(stdout);
     }

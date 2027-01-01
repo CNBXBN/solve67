@@ -49,8 +49,10 @@ typedef struct {
     int gpu_skipped_n;
     int ok;
     int via_gpu;
+    int via_gpu_flat;
     int via_cpu_flat;
     int via_cpu_impossible;
+    int fusion;
     char expr[512];
     double tg;
     double tc;
@@ -199,39 +201,28 @@ static DWORD WINAPI worker_proc(LPVOID param)
     double t_all = now_sec();
 
     if (j->optimize) {
-        double t0 = now_sec();
-        if (solve_cpu_flat(&prob, j->target, j->track, j->concat,
-                           j->expr, sizeof(j->expr), 0, &j->tc)) {
-            j->ok = 1;
-            j->via_cpu_flat = 1;
-        }
-        j->tc = now_sec() - t0;
+        OptResult r;
+        solve_optimize(&prob, j->target, j->track, j->concat,
+                       j->use_gpu, j->gpu_device, 0, &r);
+        j->ok = r.ok;
+        j->via_cpu_flat = r.via_flat;
+        j->via_gpu = r.via_gpu;
+        j->via_gpu_flat = r.via_gpu_flat;
+        j->via_cpu_impossible = r.via_impossible;
+        j->fusion = r.fusion;
+        j->scanned = r.scanned;
+        snprintf(j->expr, sizeof(j->expr), "%s", r.expr);
+        j->tc = r.time_sec;
+        j->tg = r.time_sec;
+        j->total_time = r.time_sec;
+        PostMessageW(g_hwnd, WM_APP_DONE, 0, (LPARAM)j);
+        return 0;
     }
 
-    int proved_impossible = 0;
-    int value_state = 0;
-    if (j->optimize && !j->ok && j->n >= 8) {
-        double t0 = now_sec();
-        value_state = value_probe(&prob, j->target, 650000);
-        j->tc = now_sec() - t0;
-        if (value_state == 1) {
-            proved_impossible = 1;
-            j->via_cpu_impossible = 1;
-        }
-    }
-
-    int cpu_early = (j->optimize && (j->n <= CPU_OPT_DP_FIRST_MAXN || value_state == 2));
-    if (!j->ok && !proved_impossible && cpu_early) {
-        double t1 = now_sec();
-        j->ok = solve_cpu(&prob, j->target, j->track, j->concat, j->optimize,
-                          j->expr, sizeof(j->expr), 0, &j->tc, &(uint64_t){0});
-        j->tc = now_sec() - t1;
-    }
-
-    if (!j->ok && !proved_impossible && !cpu_early && j->use_gpu && j->n <= GPU_MAXN) {
+    if (j->use_gpu && j->n <= GPU_MAXN) {
         j->gpu_attempted = 1;
         double t0 = now_sec();
-        int got = solve_gpu(&prob, j->target, j->track, j->concat, j->optimize,
+        int got = solve_gpu(&prob, j->target, j->track, j->concat, 0,
                             j->gpu_device, GPU_CHUNK_TARGET_ITEMS, GPU_DEFAULT_MAX, 0,
                             j->expr, sizeof(j->expr), &j->tg, &j->scanned);
         j->tg = now_sec() - t0; /* includes kernel build, unlike scan-only timer */
@@ -239,13 +230,13 @@ static DWORD WINAPI worker_proc(LPVOID param)
         /* Release every OpenCL object and unload OpenCL.dll right away. */
         gpu_shutdown();
         cl_unload();
-    } else if (!j->ok && !proved_impossible && !cpu_early && j->use_gpu && j->n > GPU_MAXN) {
+    } else if (j->use_gpu && j->n > GPU_MAXN) {
         j->gpu_skipped_n = 1;
     }
 
-    if (!j->ok && !proved_impossible && !cpu_early) {
+    if (!j->ok) {
         double t1 = now_sec();
-        j->ok = solve_cpu(&prob, j->target, j->track, j->concat, j->optimize,
+        j->ok = solve_cpu(&prob, j->target, j->track, j->concat, 0,
                           j->expr, sizeof(j->expr), 0, &j->tc, &(uint64_t){0});
         j->tc = now_sec() - t1;
     }
@@ -338,17 +329,16 @@ static void start_job(void)
 
     SetWindowTextW(g_ed_out,
         L"正在计算，请稍候……\r\n\r\n"
-        L"· 勾选“寻找符号最少的解”时，先按“切分数字 + 枚举运算符”快速搜索 0 对括号的最优解；\r\n"
-        L"· 若需要括号：8 位以内用 CPU 精确 DP；9–10 位在勾选显卡时用 OpenCL 全量优化；11–12 位用 CPU 精确 DP。\r\n"
+        L"· 最少符号模式采用 CPU + GPU 融合计算；\r\n"
+        L"· 9–10 位由 CPU 精确代价 DP 与 GPU 无括号并行枚举同时求解，先得到最优解者生效；\r\n"
+        L"· 8 位以内由 CPU 快速完成，11–12 位由 CPU 完成；\r\n"
         L"· 计算结束后会自动释放显卡上下文、缓冲区、内核，并卸载 OpenCL 库。");
-    if (use_gpu && dn > GPU_MAXN) {
-        set_status(L"正在计算（切分枚举 / CPU 精确 DP）……");
-    } else if (use_gpu) {
-        wchar_t st[256];
-        wcscpy(st, L"正在计算（切分枚举 / GPU 加速）……");
-        set_status(st);
+    if (use_gpu && dn > CPU_OPT_DP_FIRST_MAXN && dn <= GPU_MAXN) {
+        set_status(L"正在计算（CPU + GPU 融合计算）……");
+    } else if (use_gpu && dn > GPU_MAXN) {
+        set_status(L"正在计算（CPU 切分枚举 / 精确 DP）……");
     } else {
-        set_status(L"正在计算（切分枚举 / CPU 精确 DP）……");
+        set_status(L"正在计算（CPU 切分枚举 / 精确 DP）……");
     }
 
     g_thread = CreateThread(NULL, 0, worker_proc, job, 0, NULL);
@@ -384,6 +374,8 @@ static void on_done(Job *j)
             if (j->optimize) {
                 if (j->via_cpu_flat)
                     wapp(out, 4096, L"优化结果：按“切分数字 + 枚举运算符”找到 0 对括号的最优解，且运算符个数最少。\r\n");
+                else if (j->via_gpu_flat)
+                    wapp(out, 4096, L"优化结果：CPU 与 GPU 融合搜索，GPU 先找到 0 对括号的最优解。\r\n");
                 else
                     wapp(out, 4096, L"优化结果：已穷举全部合法表达式，括号对数最少优先，其次运算符个数最少。\r\n");
             }
@@ -396,22 +388,24 @@ static void on_done(Job *j)
             wapp(out, 4096, d);
             wapp(out, 4096, L"）\r\n");
             if (j->optimize) {
-                wappf(out, 4096, L"耗时：%.3f 秒（含 OpenCL 初始化与内核编译；GPU 全量扫描 %llu 个表达式）\r\n",
-                      j->tg, (unsigned long long)j->scanned);
+                wapp(out, 4096, L"融合计算：CPU 同时运行精确代价 DP，GPU 并行枚举无括号表达式。\r\n");
+                wappf(out, 4096, L"耗时：%.3f ms（含 OpenCL 初始化与内核编译；GPU 扫描 %llu 个候选）\r\n",
+                      j->tg * 1000.0, (unsigned long long)j->scanned);
             } else {
-                wappf(out, 4096, L"耗时：%.3f 秒（含 OpenCL 初始化与内核编译；GPU 扫描了 %llu 个表达式）\r\n",
-                      j->tg, (unsigned long long)j->scanned);
+                wappf(out, 4096, L"耗时：%.3f ms（含 OpenCL 初始化与内核编译；GPU 扫描了 %llu 个表达式）\r\n",
+                      j->tg * 1000.0, (unsigned long long)j->scanned);
             }
         } else if (j->via_cpu_flat) {
             wapp(out, 4096, L"来源：CPU 切分数字 + 符号枚举（快速最优路径）\r\n");
-            wappf(out, 4096, L"耗时：%.3f 秒\r\n", j->tc);
+            wappf(out, 4096, L"耗时：%.3f ms\r\n", j->tc * 1000.0);
         } else {
             wapp(out, 4096, L"来源：CPU 精确区间 DP");
             if (j->gpu_attempted) wapp(out, 4096, L"（GPU 未命中，已自动回退）");
             else if (j->gpu_skipped_n) wapp(out, 4096, L"（数字超过 10 位，GPU 穷举不适用）");
+            else if (j->fusion) wapp(out, 4096, L"（与 GPU 融合并行，CPU 先得到最优解）");
             else if (!j->use_gpu) wapp(out, 4096, L"（未启用显卡加速）");
             wapp(out, 4096, L"\r\n");
-            wappf(out, 4096, L"耗时：%.3f 秒\r\n", j->tc);
+            wappf(out, 4096, L"耗时：%.3f ms\r\n", j->tc * 1000.0);
         }
         wapp(out, 4096, L"\r\n计算已完成：GPU 上下文、显存缓冲、内核与 OpenCL 库已释放，CPU 中间表已清空。\r\n");
         set_status(L"计算完成：找到解");
@@ -422,12 +416,12 @@ static void on_done(Job *j)
             /* not reached for failure, kept for completeness */
         } else if (j->via_cpu_impossible) {
             wapp(out, 4096, L"判定方式：CPU 值域 DP 已证明不存在任何合法表达式。\r\n");
-            wappf(out, 4096, L"耗时：%.3f 秒\r\n", j->tc);
+            wappf(out, 4096, L"耗时：%.3f ms\r\n", j->tc * 1000.0);
         } else {
             wapp(out, 4096, L"判定方式：CPU 精确区间 DP 已穷尽所有合法表达式");
             if (j->gpu_attempted) wapp(out, 4096, L"（GPU 预算内未命中后回退确认）");
             wapp(out, 4096, L"。\r\n");
-            wappf(out, 4096, L"耗时：%.3f 秒\r\n", j->tc);
+            wappf(out, 4096, L"耗时：%.3f ms\r\n", j->tc * 1000.0);
         }
         wapp(out, 4096, L"\r\n计算已结束：GPU 上下文、显存缓冲、内核与 OpenCL 库已释放，CPU 中间表已清空。\r\n");
         set_status(L"计算完成：无解");
@@ -543,7 +537,8 @@ static void create_controls(HWND hwnd)
         L"  · 目标值默认 67。\r\n\r\n"
         L"显卡加速：\r\n"
         L"  · 默认自动选择算力最高的 OpenCL 显卡，也可在列表里指定；\r\n"
-        L"  · 最少符号模式会先做“切分数字 + 枚举运算符”快速搜索，需要括号时再使用 CPU 精确 DP 或 GPU 全量优化；\r\n"
+        L"  · 9–10 位的最少符号模式采用融合计算：GPU 并行枚举无括号表达式，CPU 同时运行精确代价 DP；\r\n"
+        L"  · 8 位以内会直接由 CPU 快速完成，避免无效的显卡初始化；\r\n"
         L"  · 取消勾选即不用显卡，全部在 CPU 上完成；\r\n"
         L"  · 每次计算结束都会立即释放 OpenCL 上下文、缓冲区、内核并卸载库。");
 }
